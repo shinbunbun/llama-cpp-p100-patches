@@ -1,9 +1,9 @@
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 14db2ce7c..e7de3bbf5 100644
+index 18eec5e6b..6fbfb0958 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -1930,6 +1930,29 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
-         ggml_cuda_mul_mat_q(ctx, src0, src1, nullptr, dst);
+@@ -2595,6 +2595,29 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+     if (src0->type == GGML_TYPE_F8_E4M3 && ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst)) {
          return;
      }
 +    // A speculative verify batch sends the LM head down the cuBLAS path, whose F16 copy of the

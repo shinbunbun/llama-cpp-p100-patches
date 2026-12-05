@@ -1,5 +1,5 @@
 diff --git a/ggml/src/ggml-cuda/cpy.cu b/ggml/src/ggml-cuda/cpy.cu
-index 90a06b97b..47cb4f801 100644
+index f1f1bf2da..edf69029c 100644
 --- a/ggml/src/ggml-cuda/cpy.cu
 +++ b/ggml/src/ggml-cuda/cpy.cu
 @@ -41,6 +41,43 @@ static __global__ void cpy_scalar(const char * cx, char * cdst, const int64_t ne

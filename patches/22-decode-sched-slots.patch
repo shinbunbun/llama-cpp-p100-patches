@@ -1,5 +1,5 @@
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 07b4c6148..9bd0cde7c 100644
+index aa0b93045..f33544f87 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -7,6 +7,7 @@
@@ -9,11 +9,67 @@ index 07b4c6148..9bd0cde7c 100644
 +#include "llama-memory-hybrid-idx.h"
  #include "llama-mmap.h"
  #include "llama-model.h"
- #include "llama-ext.h"
-@@ -642,6 +643,83 @@ void llama_context::sched_reserve() {
+ #include "llama-moe-cache.h"
+@@ -786,13 +787,49 @@ void llama_context::sched_new(const sched_params & params) {
+         return;
+     }
  
-     sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, cparams.pipeline_parallel, cparams.op_offload));
+-    sched.reset(ggml_backend_sched_new(
++    sched = sched_create(params);
++
++    sched_params_cur = params;
++}
++
++ggml_backend_sched_ptr llama_context::sched_create(const sched_params & params) {
++    ggml_backend_sched_ptr res(ggml_backend_sched_new(
+             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
  
+-    ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+-    ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
++    ggml_backend_sched_set_copy_callback(res.get(), sched_copy_experts, this);
++    ggml_backend_sched_set_realloc_callback(res.get(), sched_graph_realloc, this);
+ 
+-    sched_params_cur = params;
++    return res;
++}
++
++void llama_context::dec_slots_new(int n_slots, const sched_params & params) {
++    // Same rule as sched_new(): a slot keeps its scheduler, and with it its compute buffer, as
++    // long as the parameters allow.  A pool of a different size (including one dropped by
++    // process_ubatch) is rebuilt from scratch.
++    const bool reuse = (int) dec_slots.size() == n_slots && params.can_reuse(dec_sched_params);
++
++    if (!reuse) {
++        dec_slots.clear();
++        dec_slots.resize(n_slots);
++        dec_sched_params = params;
++    }
++
++    for (auto & slot : dec_slots) {
++        if (!slot.sched) {
++            slot.sched = sched_create(params);
++        }
++
++        if (!slot.res) {
++            slot.res = std::make_unique<llm_graph_result>(params.max_nodes);
++        }
++        slot.res->set_max_nodes(params.max_nodes);
++
++        slot.last_use = 0;
++    }
++
++    // dec_cur can point at a slot that is gone, and a kept slot's graph was built for the
++    // previous reserve.
++    dec_slots_invalidate();
+ }
+ 
+ void llama_context::sched_reserve() {
+@@ -830,6 +867,98 @@ void llama_context::sched_reserve() {
+         /*.op_offload =*/ cparams.op_offload,
+     });
+ 
++    int n_slots = 0;
++
 +    {
 +        // Decode graph slots.  LLAMA_DEC_SLOTS=0 disables them (upstream behaviour).
 +        // Reuse hits saturate around 8 slots (275 at 4, 295 at 8, 301 at 16), but each slot owns
@@ -22,7 +78,7 @@ index 07b4c6148..9bd0cde7c 100644
 +        // 4 is the default because it keeps most of the gain at half the VRAM; raise it when
 +        // there is headroom.
 +        const char * LLAMA_DEC_SLOTS = getenv("LLAMA_DEC_SLOTS");
-+        int n_slots = LLAMA_DEC_SLOTS ? atoi(LLAMA_DEC_SLOTS) : 4;
++        n_slots = LLAMA_DEC_SLOTS ? atoi(LLAMA_DEC_SLOTS) : 4;
 +        n_slots = std::max(0, std::min(n_slots, 32));
 +
 +        if (model.split_mode() == LLAMA_SPLIT_MODE_TENSOR && n_slots > 0) {
@@ -49,6 +105,28 @@ index 07b4c6148..9bd0cde7c 100644
 +            n_slots = 0;
 +        }
 +
++        // GGML_SCHED_DEBUG_REALLOC aborts when a scheduler reallocates for a graph of the size it
++        // already held, i.e. when the reserve did not cover it.  A slot has no reserve to speak
++        // of: it grows on demand (a larger n_tokens, or the next n_kv step, at an unchanged node
++        // count), so under that check the pool is off and every graph uses the main scheduler.
++        {
++#ifdef GGML_SCHED_NO_REALLOC
++            int debug_realloc = 1;
++#else
++            int debug_realloc = 0;
++#endif
++            const char * GGML_SCHED_DEBUG_REALLOC = getenv("GGML_SCHED_DEBUG_REALLOC");
++            debug_realloc = GGML_SCHED_DEBUG_REALLOC ? atoi(GGML_SCHED_DEBUG_REALLOC) : debug_realloc;
++
++            if (debug_realloc > 0 && n_slots > 0) {
++                if (!dec_realloc_logged) {
++                    LLAMA_LOG_INFO("%s: decode graph slots disabled: the scheduler aborts on reallocations (GGML_SCHED_DEBUG_REALLOC)\n", __func__);
++                    dec_realloc_logged = true;
++                }
++                n_slots = 0;
++            }
++        }
++
 +        // Why the token cap defaults to 4, rather than being an arbitrary number:
 +        //   ggml_cuda_check_fusion_memory_ranges decides fusion from the ACTUAL tensor addresses,
 +        //   so a different compute-buffer layout changes which fusions fire and therefore changes
@@ -71,20 +149,11 @@ index 07b4c6148..9bd0cde7c 100644
 +        // bit-identity bound above, not by VRAM.
 +        dec_max_tok = std::max(0, std::min(dec_max_tok, (int) n_ubatch()));
 +
-+        dec_slots.resize(n_slots);
-+
-+        // dec_cur can point past the end after a shrinking resize, and the old slots' valid /
-+        // last_use say nothing about the schedulers being installed here.
-+        dec_cur = -1;
-+
-+        for (auto & slot : dec_slots) {
-+            slot.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(),
-+                                                    backend_ptrs.size(), max_nodes,
-+                                                    cparams.pipeline_parallel, cparams.op_offload));
-+            slot.res.reset(new llm_graph_result(max_nodes));
-+            slot.valid    = false;
-+            slot.last_use = 0;
-+        }
++        dec_slots_new(n_slots, {
++            /*.max_nodes  =*/ max_nodes,
++            /*.parallel   =*/ cparams.pipeline_parallel,
++            /*.op_offload =*/ cparams.op_offload,
++        });
 +
 +        if (n_slots > 0) {
 +            LLAMA_LOG_DEBUG("%s: decode graph slots = %d (n_tokens <= %d)\n", __func__, n_slots, dec_max_tok);
@@ -94,22 +163,21 @@ index 07b4c6148..9bd0cde7c 100644
      llama_memory_context_ptr mctx;
      if (memory) {
          LLAMA_LOG_DEBUG("%s: reserving full memory module\n", __func__);
-@@ -680,6 +758,14 @@ void llama_context::sched_reserve() {
-                 LLAMA_LOG_WARN("%s: compute buffer allocation failed, retrying without pipeline parallelism\n", __func__);
-                 cparams.pipeline_parallel = false;
-                 sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), max_nodes, false, cparams.op_offload));
-+                // The slots were created with pipeline parallelism and would keep n_copies > 1,
-+                // while the synchronize before set_inputs is gated on cparams.pipeline_parallel.
-+                for (auto & slot : dec_slots) {
-+                    slot.sched.reset(ggml_backend_sched_new(backend_ptrs.data(), backend_buft.data(),
-+                                                            backend_ptrs.size(), max_nodes,
-+                                                            false, cparams.op_offload));
-+                    slot.valid = false;
-+                }
+@@ -872,6 +1001,13 @@ void llama_context::sched_reserve() {
+                     /*.parallel   =*/ false,
+                     /*.op_offload =*/ cparams.op_offload,
+                 });
++                // The slots follow the main scheduler: parallel copies would multiply their
++                // compute buffers just the same.
++                dec_slots_new(n_slots, {
++                    /*.max_nodes  =*/ max_nodes,
++                    /*.parallel   =*/ false,
++                    /*.op_offload =*/ cparams.op_offload,
++                });
                  gf = graph_reserve(n_tokens, n_seqs, n_outputs_pp, mctx.get());
              }
              if (!gf) {
-@@ -773,7 +859,7 @@ void llama_context::synchronize() {
+@@ -967,7 +1103,7 @@ void llama_context::synchronize() {
          return;
      }
  
@@ -118,15 +186,15 @@ index 07b4c6148..9bd0cde7c 100644
  
      // FIXME: if multiple single tokens are evaluated without a synchronization,
      // the stats will be added to the prompt evaluation stats
-@@ -879,6 +965,7 @@ bool llama_context::memory_update(bool optimize) {
-             }
+@@ -1071,6 +1207,7 @@ bool llama_context::memory_update(bool optimize) {
+             res->reset();
          }
          gf_res_prev_active = nullptr;
 +        dec_slots_invalidate();
  
          if (!mctx->apply()) {
              LLAMA_LOG_ERROR("%s: failed to apply memory update\n", __func__);
-@@ -1404,30 +1491,104 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1831,23 +1968,97 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -212,14 +280,6 @@ index 07b4c6148..9bd0cde7c 100644
 +    if (hit) {
          //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
  
-         // with pipeline parallelism, the previous graph_compute_async may still be running
-         // on the GPU. we must synchronize before set_inputs to avoid overwriting input tensors
-         // that the previous compute is still reading.
-         if (cparams.pipeline_parallel) {
--            ggml_backend_sched_synchronize(sched.get());
-+            ggml_backend_sched_synchronize(sch);
-         }
- 
          n_reused++;
      } else {
 -        gf_res_prev_active = nullptr;
@@ -238,7 +298,7 @@ index 07b4c6148..9bd0cde7c 100644
  
          //const auto t_start_us = ggml_time_us();
  
-@@ -1441,13 +1602,69 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -1861,13 +2072,69 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -313,7 +373,7 @@ index 07b4c6148..9bd0cde7c 100644
      }
  
      // set the input data for the input tensors
-@@ -1558,7 +1775,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+@@ -1991,7 +2258,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
  
      // extract logits
      if (logits.data && t_logits) {
@@ -322,7 +382,7 @@ index 07b4c6148..9bd0cde7c 100644
          GGML_ASSERT(backend_res != nullptr);
          GGML_ASSERT(logits.data != nullptr);
  
-@@ -1567,7 +1784,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+@@ -2000,7 +2267,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
  
      // extract embeddings
      if (embd.data && t_embd) {
@@ -331,7 +391,7 @@ index 07b4c6148..9bd0cde7c 100644
          GGML_ASSERT(backend_embd != nullptr);
  
          switch (cparams.pooling_type) {
-@@ -1622,7 +1839,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+@@ -2055,7 +2322,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
  
      // extract nextn embeddings (hidden state before the final output norm)
      if (embd_nextn.data && t_h_nextn && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
@@ -340,7 +400,7 @@ index 07b4c6148..9bd0cde7c 100644
          GGML_ASSERT(backend_h != nullptr);
  
          const uint32_t n_embd = hparams.n_embd_out();
-@@ -1938,7 +2155,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2419,7 +2686,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
          // extract logits
          if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
@@ -349,7 +409,7 @@ index 07b4c6148..9bd0cde7c 100644
              GGML_ASSERT(backend_res != nullptr);
              GGML_ASSERT(logits.data != nullptr);
  
-@@ -1953,7 +2170,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2434,7 +2701,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
          // extract embeddings
          if (embd.data && t_embd && n_outputs > 0) {
@@ -358,16 +418,16 @@ index 07b4c6148..9bd0cde7c 100644
              GGML_ASSERT(backend_embd != nullptr);
  
              switch (cparams.pooling_type) {
-@@ -2022,7 +2239,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
-             const int64_t offset = masked ? n_outputs_prev  : n_tokens_prev;
+@@ -2504,7 +2771,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
  
-             if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE) {
+             // the device buffer replaces the host extraction, see build_h_nextn_dev()
+             if (embd_nextn.data && t_h_nextn && n_rows > 0 && cparams.pooling_type == LLAMA_POOLING_TYPE_NONE && !write_h_nextn) {
 -                ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched.get(), t_h_nextn);
 +                ggml_backend_t backend_h = ggml_backend_sched_get_tensor_backend(sched_active(), t_h_nextn);
                  GGML_ASSERT(backend_h != nullptr);
  
                  const uint32_t n_embd  = hparams.n_embd_out();
-@@ -2045,10 +2262,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2527,10 +2794,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              const auto stride = n_vocab;
  
              // async copy the sampling data from the backend to the host
@@ -382,7 +442,7 @@ index 07b4c6148..9bd0cde7c 100644
          }
  
          n_outputs_prev += n_outputs;
-@@ -2301,7 +2518,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
+@@ -2810,7 +3077,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
          const size_t dst_offset = token_offset * row_floats;
          GGML_ASSERT(dst_offset + nfloats <= embd_layer_inp[il].size);
  
@@ -391,15 +451,15 @@ index 07b4c6148..9bd0cde7c 100644
          GGML_ASSERT(backend != nullptr);
          // Tensor-split backends require a zero source offset.
          ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
-@@ -2542,6 +2759,7 @@ ggml_cgraph * llama_context::graph_reserve(
-         }
+@@ -3010,6 +3277,7 @@ ggml_cgraph * llama_context::graph_reserve(
+         res->reset();
      }
      gf_res_prev_active = nullptr;
 +    dec_slots_invalidate();
  
      // store the n_outputs as it is, and restore it afterwards
      // TODO: not sure if needed, might simplify in the future by removing this
-@@ -2581,6 +2799,22 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3055,6 +3323,22 @@ ggml_cgraph * llama_context::graph_reserve(
      return gf;
  }
  
@@ -422,7 +482,7 @@ index 07b4c6148..9bd0cde7c 100644
  llm_graph_params llama_context::graph_params(
                          llm_graph_result * res,
                        const llama_ubatch & ubatch,
-@@ -2592,7 +2826,7 @@ llm_graph_params llama_context::graph_params(
+@@ -3065,7 +3349,7 @@ llm_graph_params llama_context::graph_params(
          /*.cparams     =*/ cparams,
          /*.ubatch      =*/ ubatch,
          /*.gtype       =*/ gtype,
@@ -431,16 +491,36 @@ index 07b4c6148..9bd0cde7c 100644
          /*.backend_cpu =*/ backend_cpu,
          /*.cvec        =*/ cvec.get(),
          /*.loras       =*/ loras.get(),
-@@ -2625,7 +2859,7 @@ ggml_status llama_context::graph_compute(
-         set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
-     }
+@@ -3091,6 +3375,12 @@ void llama_context::sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph
+ 
+     auto * lctx = static_cast<llama_context *>(user_data);
+ 
++    // Decode slots reserve lazily, so growing one is how it gets its buffer -- not a reserve
++    // that fell short.  Only the main scheduler is counted and traced.
++    if (sched != lctx->sched.get()) {
++        return;
++    }
++
+     if (graph_size_changed) {
+         lctx->n_reallocs_diff++;
+     } else {
+@@ -3126,13 +3416,13 @@ ggml_status llama_context::graph_compute(
+ 
+     copy_experts.reset();
  
 -    auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
 +    auto status = ggml_backend_sched_graph_compute_async(sched_active(), gf);
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
      }
-@@ -2653,7 +2887,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
+ 
+     // stop polling while the other backends wrap up
+-    if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched.get()) > 1) {
++    if (tp != nullptr && pause_fn != nullptr && ggml_backend_sched_get_n_splits(sched_active()) > 1) {
+         pause_fn(tp);
+     }
+ 
+@@ -3249,7 +3539,7 @@ llm_graph_cb llama_context::graph_get_cb() const {
                  for (const auto & backend : backends) {
                      if (ggml_backend_get_device(backend.get()) == dev_layer) {
                          if (ggml_backend_supports_op(backend.get(), cur)) {
@@ -449,7 +529,7 @@ index 07b4c6148..9bd0cde7c 100644
                          }
                      }
                  }
-@@ -3494,6 +3728,21 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
+@@ -4147,6 +4437,21 @@ llama_memory_breakdown llama_context::memory_breakdown() const {
              ret[buft].context += size;
          }
      }
@@ -468,10 +548,10 @@ index 07b4c6148..9bd0cde7c 100644
 +        }
 +    }
 +
-     if (model.hparams.no_alloc) {
+     if (model.no_alloc()) {
          for (size_t i = 0; i < backends.size(); ++i) {
              ggml_backend_t             backend = backends[i].get();
-@@ -3599,6 +3848,12 @@ void llama_context::opt_epoch_iter(
+@@ -4252,6 +4557,12 @@ void llama_context::opt_epoch_iter(
          int64_t                          ndata_in_loop,
          int64_t                          t_loop_start) {
      GGML_ASSERT(opt_ctx);
@@ -485,10 +565,20 @@ index 07b4c6148..9bd0cde7c 100644
      const uint32_t n_batch  = std::min(this->n_batch(),  n_ctx);
      const uint32_t n_ubatch = std::min(this->n_ubatch(), n_batch);
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 95b722628..a4aeecdc3 100644
+index 3e3921c7d..6382bc248 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
-@@ -354,6 +354,38 @@ private:
+@@ -313,6 +313,9 @@ private:
+     // create a new backend scheduler with the given parameters, unless the current one can be reused
+     void sched_new(const sched_params & params);
+ 
++    // create a backend scheduler with the callbacks of this context, every scheduler that runs the model graphs is created here
++    ggml_backend_sched_ptr sched_create(const sched_params & params);
++
+     // ggml_backend_sched copy callback, copies only the experts used by MUL_MAT_ID and updates the MoE cache
+     static bool sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data);
+ 
+@@ -403,6 +406,43 @@ private:
  
      ggml_backend_sched_ptr sched;
  
@@ -516,14 +606,19 @@ index 95b722628..a4aeecdc3 100644
 +    uint64_t dec_clock   = 0;
 +    int      dec_max_tok = 0;  // use a slot when n_tokens is at most this
 +    bool     dec_kpool_logged = false;
++    bool     dec_realloc_logged = false;
++
++    sched_params dec_sched_params; // of the schedulers in dec_slots
 +
 +    // The scheduler that currently holds the allocation; output retrieval and graph_compute use it.
 +    ggml_backend_sched_t sched_active() const {
 +        return dec_cur < 0 ? sched.get() : dec_slots[dec_cur].sched.get();
 +    }
 +
++    // (Re)build the pool for a reserve; called wherever sched_new() is.
++    void dec_slots_new(int n_slots, const sched_params & params);
 +    void dec_slots_invalidate();
 +
-     bool sched_need_reserve = true;
+     sched_params sched_params_cur;
  
-     ggml_backend_t backend_cpu = nullptr;
+     bool sched_need_reserve = true;

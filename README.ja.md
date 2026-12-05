@@ -1,6 +1,6 @@
 # llama-cpp-p100-patches
 
-[llama.cpp](https://github.com/ggml-org/llama.cpp) の性能パッチ 43 本。
+[llama.cpp](https://github.com/ggml-org/llama.cpp) の性能パッチ 39 本。
 **Tesla P100 (GP100, sm_60)** 上で開発し、実測した。
 
 English: [README.md](README.md)
@@ -14,8 +14,8 @@ $ nix build github:shinbunbun/llama-cpp-p100-patches#llama-cpp-sm60
 cuBLAS に落ちる一方で、このカードが本当に得意な命令は使われないままになる。
 名前に `sm60` が付くパッチは、この非対称性を突いたものである。
 
-**とはいえ、43 本のうち Pascal 世代以前に限定されているのは 8 本だけである。** もう 1 本は
-アーキテクチャで分岐しない定数を変えるので、全 GPU に影響する。残る 34 本はハードウェアに
+**とはいえ、39 本のうち Pascal 世代以前に限定されているのは 7 本だけである。** もう 1 本は
+アーキテクチャで分岐しない定数を変えるので、全 GPU に影響する。残る 31 本はハードウェアに
 依存しない。内訳はカーネル融合、添字計算の修正、ホスト側のサンプラー経路 2 本、
 スケジューラ 5 本、行全体のソートを避ける `top_k` 経路 2 本、仕事量に起動形状を合わせた
 gather カーネル、そして参照テーブル 2 種の共有メモリ化である。ただしこのうち 6 本は
@@ -75,9 +75,9 @@ MoE は 4 ラウンド (0.16% / 0.12%)。
 これはリベースが退行でないことを示すだけで、`v0.2.0` の無改変に対してこのパッチ集が
 どれだけの価値かを言い直したものではない。
 
-**`v0.4.0`・`v0.5.0`・`v0.6.0` へのリベースにより、この差はさらに広がっている。** 上の無改変 vs
+**`v0.4.0`・`v0.5.0`・`v0.6.0`・`v1.1.0` へのリベースにより、この差はさらに広がっている。** 上の無改変 vs
 パッチ適用の表も `v0.2.0` の非退行確認も、いま出荷しているツリーに対しては取り直して
-いないので、どちらも実際に動くツリーからリベース 3 回分離れた数値になっている。`v0.5.0` と `v0.6.0` への
+いないので、どちらも実際に動くツリーからリベース 4 回分離れた数値になっている。`v0.5.0`、`v0.6.0`、`v1.1.0` への
 リベースは代わりに 1 つ前のパッチ集と比較して測った (下記)。
 
 **`v0.5.0` へのリベースは `v0.4.0` のパッチ集と比較して測った。** 1・2 行目のモデルで
@@ -104,6 +104,27 @@ decode 10.23 → 11.75 t/s、VRAM ピーク 14,971 → 14,393 MiB である。�
 (26 問 × 40k・130k・210k トークンの 3 種の干し草) は 61/78 → 63/78、McNemar の正確確率 p = 0.625
 で差は無い。このモデルの greedy 出力は `v0.5.0` のパッチ集とビット一致しない (3 プロンプト中 2 つが
 約 30 トークンで分岐する)。upstream の k-pool が 44 を置き換えたためである。
+
+**`v1.1.0` へのリベースは `v0.6.0` のパッチ集と比較して測った** (P100 1 枚)。
+Wikitext の perplexity (512 × 80 チャンク、上とは別のテキスト) は `v1.1.0` のパッチ集と
+無改変 `v1.1.0` で一致する: 9B 7.9876、35B-A3B 6.9541、27B 6.8231 (`v0.6.0` のパッチ集は
+8.0158、6.9540、6.8311)。`llama-bench -p 512 -n 64 -r 3` を順序を回して 4 ラウンド、
+2 本目の `v0.6.0` アームをノイズの基準にした: 9B pp512 628.1 → 664.3 t/s (+5.8%)、tg64
+73.09 → 72.78 (−0.4%、2 本目も −0.4%)。35B-A3B pp512 476.3 → 748.1 (+57%)、tg64 80.00 →
+79.49 (−0.6%、2 本目 +0.1%)。CPU offload の 27B pp512 101.4 → 102.6、tg64 16.49 → 16.74
+(+1.6%)。貪欲生成は 3 モデルとも実行ごとにビット一致し、全層 GPU の 27B は無改変 `v1.1.0` と
+ビット一致する (tg 22.2 対 13.5 t/s)。MTP (n-max 4、下書き数固定、logprobs 要求なし) の
+draft-verify 1 ステップは 9B 31.73 → 32.75 ms、35B-A3B 33.61 → 34.67 ms (+3.2%、無改変
+`v1.1.0` は 47.5 と 54.1 ms)。upstream が gated delta-net の巻き戻しを replay に置き換えた
+(ggml-org/llama.cpp#31669) ため、24・26・27 がほぼ無料にしていたスナップショット経路が
+無くなり、replay 経路の層ごとの gather にはまだどのパッチも効いていない。sparse-attention MoE
+の本番相当の構成 (ctx 262,144) では、40k 深さで decode 17.56 → 18.45 t/s (+5.1%)、prefill
+264.7 → 275.9 t/s、210k 深さで decode 18.23 → 18.18 t/s、prefill 265.0 → 270.9 t/s、VRAM
+ピーク 14,141 → 14,207 MiB。長文脈の想起は 63/78 → 59/78、McNemar 正確検定 p = 0.125。
+不一致の 4 問はすべて `v0.6.0` 側が正解で、`v1.1.0` の 2 回の実行は 78 問すべて一致した。
+このモデルの貪欲生成は同じ `LLAMA_QWEN4EXP_HC_FOLD` でも 36〜49 トークンで `v0.6.0` の
+パッチ集と分かれ、畳み込みの有無でもどちらのタグでも変わる。畳み込んだ重みを通る prefill が
+ビット一致しないためである (42 を参照)。
 
 **どちらもパッチ 29 / 30 より前の測定である。** dense のほうは Q4_1/Q5_1 だけなので
 影響を受けない。MoE のほうはバイトの 31.7% が IQ3_XXS、47.9% が IQ2_XS で、別々の
@@ -132,24 +153,28 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 
 ## 状態
 
-- 43 本すべてを llama.cpp **`v0.6.0`** に対して生成しており、**fuzz 0・オフセット 0**
+- 39 本すべてを llama.cpp **`v1.1.0`** に対して生成しており、**fuzz 0・オフセット 0**
   で適用できる (`nix flake check` がこの両方と、`nix/patches.nix` の順序付きリストが
   `patches/` の中身と一致することを検証する)。`v0.5.0` へのリベースで 43 `fuse-hc-combine`
   を削除した。upstream 自身の hyper-connection 用 op で不要になったためである。
   `v0.6.0` へのリベースでは 44 `qwen4exp-qsa-block-key-cache` (upstream がこのアーキテクチャ用に
   自前の k-pool を持つようになった) と 48 `fuse-rms-norm-scale` (upstream が `RMS_NORM` + `SCALE` を
-  自前で融合するようになった) を削除した ([docs/patches.ja.md](docs/patches.ja.md) を参照)
+  自前で融合するようになった) を削除した。`v1.1.0` へのリベースでは 08 `mmvq-mmid-batch-sm60`
+  (upstream が sm_60 の量子化 `MUL_MAT_ID` を自前で MMVQ に留めるようになった)、17
+  `norm-register-cache` (upstream の `rms_norm` が自前で `x` をレジスタに持つようになった)、
+  18 `fuse-sibling-nodes` と 26 `cpy-fused-rows` (対象の `CPY` の連続がグラフから無くなった) を
+  削除した ([docs/patches.ja.md](docs/patches.ja.md) を参照)
   `v0.4.0` のパッチ集から移るときは既定値が 2 つ変わる。42 の重みの畳み込みには
   `LLAMA_QWEN4EXP_HC_FOLD=1` が要る。`v0.5.0` ではオフロードした疎 attention MoE を ctx 262,144 /
   ubatch 6144 で 16 GiB のカードに載せるのに `GGML_SCHED_SPLIT_INPUTS_CAP=1` (47) が要った。
-  `v0.6.0` のこのパッチ集ではどちらでも載り、47 は計算バッファを 3,402 → 1,976 MiB にする
+  `v0.6.0` ではどちらでも載り、47 は計算バッファを 3,402 → 1,976 MiB にしていた
 - upstream には未提出。明快な候補が 2 本ある。11 `penalties-direct` と
   21 `sched-reset-lazy` はアーキテクチャ非依存で、出力はビット一致、扱えない入力では
   元の経路にフォールバックする。28 `top-k-partial` は代わりに CUDA 専用で、`__shfl_xor_sync`
   の呼び出しが cub の 3 引数形を取るのに対し HIP のベンダヘッダはこれを 4 引数マクロとして
   定義しており、カーネル自体も全体を通じて 32 レーン warp を前提にしているため、ブロック
-  全体を `#if !defined(GGML_USE_HIP)` で囲み、HIP ビルドでは upstream 自身のフォールバック
-  (`ncols = 1024` 超では radix top-k、以下ではフルソート) をそのまま使わせている (詳細は
+  全体を `#if !defined(GGML_USE_HIP)` で囲み、HIP ビルドでは upstream 自身のディスパッチを
+  そのまま使わせている (詳細は
   [docs/patches.ja.md](docs/patches.ja.md))。出していないのは単に手が回っていないから
   にすぎない
 - `v0.6.0` に全パッチを当てて P100 で `test-backend-ops` を回すと、フルスイートは無改変・パッチ適用の
@@ -173,12 +198,12 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
   A/B がある（[docs/patches.ja.md](docs/patches.ja.md)）。例外は 1 本で、34 は単独では
   効果が無く、項目にそう書いてある
 - パッチ自身が断っていない限り、出力は無パッチ版と**ビット一致**する。出力が変わるのは
-  少数で (09 は K が 4 ワープ中 3 ワープ分を要する場合、12 は通る幅で、15 は設計上、31 は
+  少数で (09 は K が 4 ワープ中 3 ワープ分を要する場合、12 は通る幅で、15 は設計上、28 は返すインデックスの順序 (`v0.7.0` 以降その前で走ることになった upstream の radix top-k は順序が決まっていない)、31 は
   KV キャッシュがチャンク長を超えた場合、35 は MUL_MAT_ID が MMQ から MMVQ に移るため、
   36 は投機の検証バッチが cuBLAS を通らなくなるため、39 はリダクション順、41 は置き換える
-  ソートが値降順なのに対し出力がインデックス昇順であるため、45 は集めたセルの attention が top-k 順に加算されるため (詰め物版の flash attention を取ればさらに変わる)、46 は expert が CPU と
+  ソートが値降順だったのに対し出力がインデックス昇順であるため (いまは upstream の radix top-k の前にも入るが、そちらは順序を持たない)、45 は集めたセルの attention が top-k 順に加算されるため (詰め物版の flash attention を取ればさらに変わる)、46 は expert が CPU と
   GPU のあいだを移動するため)、それぞれ根拠を添えて明示してある。このうち**既定で有効**な
-  のは 09・12・31・45 で、15・35・36・39・41・46 は既定オフである。22 だけは
+  のは 09・12・28・31・45 で、15・35・36・39・41・46 は既定オフである。22 だけは
   ビット一致の根拠が**論証ではなく実測**である。既定の `n_tokens <= 4` は dense と MoE で
   一致を確認したという事実であって、compute バッファのレイアウト差が融合判定を変えない
   ことの証明ではない。47 は既定オフで、有効にすると split の入力数に上限を掛けるので
@@ -201,7 +226,6 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 | 04 | `concat-non-cont-flat` | CUDA | カーネル 18.0 → 4.7 µs |
 | 05 | `mmvf-f32-pascal` | pre-Turing | +3.7〜4.3% |
 | 07 | `mmvq-moe-rows-sm60` | all archs | decode +1.9% |
-| 08 | `mmvq-mmid-batch-sm60` | pre-Volta | +2.2% |
 | 09 | `mmvq-nwarps-small-k-sm60` | pre-Turing | MoE decode +1.29% |
 | 10 | `mmvq-q8-1-activation-cache` | CUDA | +1.17% / +0.88%、この形では約 0.5% 少ない |
 | 11 | `penalties-direct` | host | +5.3% |
@@ -210,8 +234,6 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 | 14 | `getrows-narrow-rows` | CUDA | 278 µs → 無視できる量 |
 | 15 | `mtp-draft-vocab` | model | 被覆率次第で +8.3% 〜 −17.4% |
 | 16 | `cpy-fastdiv` | CUDA | カーネル −56%、+0.82% |
-| 17 | `norm-register-cache` | CUDA | +0.71% / +0.95% |
-| 18 | `fuse-sibling-nodes` | CUDA | +1.06% |
 | 19 | `fuse-pre-add-rms-norm` | CUDA | +0.70%、**既定オフ**（`GGML_CUDA_FUSE_PRE_ADD=1`で有効化、詳細はdocs参照） |
 | 20 | `fuse-add-unary-mul` | CUDA (delta-net) | +0.72%、**既定オフ**（`GGML_CUDA_FUSE_ADD_UNARY_MUL=1`で有効化、詳細はdocs参照） |
 | 21 | `sched-reset-lazy` | host | +0.94% |
@@ -219,9 +241,8 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 | 23 | `fuse-gdn-beta-sigmoid` | CUDA (delta-net) | 起動 −4,080 発 |
 | 24 | `fuse-gdn-state-gather` | CUDA (delta-net) | decode の 1.4% |
 | 25 | `gdn-gather-single-snapshot` | CUDA (delta-net) | コピー −7.3 ms |
-| 26 | `cpy-fused-rows` | CUDA | カーネル 1.9 倍 |
 | 27 | `fuse-concat-gather` | CUDA (delta-net) | +0.74% |
-| 28 | `top-k-partial` | CUDA | カーネル 7.6 倍、decode の約 1.1% |
+| 28 | `top-k-partial` | CUDA | カーネル 7.6 倍、decode の約 1.1% (全ソートとの比較、`v0.7.0` より前) |
 | 29 | `mmvq-iq3xxs-grid-smem` | CUDA | decode +3.1〜7.6% (dense)、出力ビット一致 |
 | 30 | `mmvq-ksigns-smem` | CUDA | decode +0.2〜1.8%、カーネル IQ3_XXS −9.3%、出力ビット一致 |
 | 31 | `fattn-f16-kv-chunk` | pre-Turing | ctx 262,144 で計算バッファ −960 MiB (1,152 → 192)、decode 不変 |
@@ -232,7 +253,7 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 | 36 | `mmvq-chunk-large-batch` | CUDA | 投機バッチ後のプール −1,166 MiB、**既定オフ** (`GGML_CUDA_MMVQ_CHUNK_MIN_MIB=<MiB>`) |
 | 37 | `getrows-narrow-batched` | CUDA | prefill −9.4%、出力ビット一致、**既定オフ** (`GGML_CUDA_GETROWS_FLAT_MAX=<n>`) |
 | 38 | `getrows-q4-0-block` | CUDA | prefill −10.1%、出力ビット一致、**既定オフ** (`GGML_CUDA_GETROWS_Q4_0_BLK=1`) |
-| 39 | `gdn-lanes-per-column` | CUDA (delta-net) | prefill −4.3%、decode は不変 (32 トークン以上で発火)、**既定オフ** (`GGML_GDN_LPC=16`) |
+| 39 | `gdn-lanes-per-column` | CUDA (delta-net) | prefill −4.3% (16 レーン対 warp 幅、`v0.7.0` より前。upstream の 8 レーンとは測り直していない)、decode は不変 (32 トークン以上で発火)、**既定オフ** (`GGML_GDN_LPC=16`) |
 | 40 | `mmq-iq4-nl-threads` | no DP4A | IQ4_NL の MoE down 射影で +3〜4%、出力ビット一致 |
 | 41 | `top-k-radix-select` | CUDA | k = 2,051 で 133 → 74.8 µs、decode −2.3% (`v0.6.0` より前に測定)、**既定オフ** (`GGML_CUDA_TOP_K_SELECT=1`) |
 | 42 | `qwen4exp-hc-exact` | model | 既定で出力ビット一致。元の 3 点のパッチで decode −1%、以後は取り直していない。重みの畳み込みは**既定オフ** (`LLAMA_QWEN4EXP_HC_FOLD=1`) で、decode の経路ではビット一致 |
@@ -267,7 +288,7 @@ llama-cpp-patched = pkgs.llama-cpp.overrideAttrs (old: {
 });
 ```
 
-あるいは overlay を使う。ただし**最後に**適用し、`v0.6.0` の無改変ツリーに当てること。
+あるいは overlay を使う。ただし**最後に**適用し、`v1.1.0` の無改変ツリーに当てること。
 fuzz 0 のパッチは、同じ行を先に書き換えたものがあると reject される:
 
 ```nix
@@ -285,7 +306,7 @@ sm_60 のコードが残らず、実行時に *"named symbol not found"* で落�
 ### Nix 以外
 
 ```console
-$ git clone --branch v0.6.0 https://github.com/ggml-org/llama.cpp
+$ git clone --branch v1.1.0 https://github.com/ggml-org/llama.cpp
 $ cd llama.cpp
 $ for p in ../llama-cpp-p100-patches/patches/*.patch; do
     patch -p1 -F0 < "$p" || { echo "FAILED: $p"; break; }
@@ -339,7 +360,7 @@ $ for p in ../llama-cpp-p100-patches/patches/*.patch; do
 
 - **decode 向け**であり、特に投機デコードの検証バッチ幅 2〜5 の単一ストリーム decode に
   合わせてある。大バッチのサービングは対象外である
-- `sm_60` / `pre-Volta` / `pre-Turing` のパッチは、upstream が新しいハードウェア向けに
+- `sm_60` / `pre-Turing` のパッチは、upstream が新しいハードウェア向けに
   調整した値を変更している。`pre-Turing` には Volta が含まれるが、Volta は未実測である。
   07 はそもそも分岐していない。Turing 以降で使う前に必ず測ること
 - `CUDA (delta-net)` のパッチは、gated delta-net を持つモデル (Qwen3-Next / Qwen3.5)
