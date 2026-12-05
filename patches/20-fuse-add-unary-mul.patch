@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 29e9f1e9d..727ef8ac7 100644
+index 7db5efb29..dbc354896 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -3807,6 +3807,32 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -4872,6 +4872,32 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
          }
      }
  
@@ -32,14 +32,14 @@ index 29e9f1e9d..727ef8ac7 100644
 +        }
 +    }
 +
-     if (node->op == GGML_OP_L2_NORM) {
-         static bool disable_l2 = getenv("GGML_CUDA_DISABLE_FUSE_L2_NORM") != nullptr &&
-                                  std::atoi(getenv("GGML_CUDA_DISABLE_FUSE_L2_NORM"));
+     bool fused_mul_mat_vec = false;
+     int  fused_node_count  = 0;
+ 
 diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
-index 84788c5dc..3158a5a9d 100644
+index b3b6aa48d..7021b5f40 100644
 --- a/ggml/src/ggml-cuda/unary.cu
 +++ b/ggml/src/ggml-cuda/unary.cu
-@@ -716,6 +716,113 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
+@@ -761,6 +761,114 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
      }
  }
  
@@ -72,6 +72,7 @@ index 84788c5dc..3158a5a9d 100644
 +
 +    const int64_t off = row * (int64_t) ne0;
 +
++    ggml_cuda_pdl_sync();
 +    for (int col = threadIdx.x; col < ne0; col += (int) blockDim.x) {
 +        const float t0 = a[off + col] + bias[col];
 +        d_add[off + col] = t0;
@@ -154,7 +155,7 @@ index 84788c5dc..3158a5a9d 100644
  
  void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {
 diff --git a/ggml/src/ggml-cuda/unary.cuh b/ggml/src/ggml-cuda/unary.cuh
-index 04f3af644..9f187e091 100644
+index c6ffdb9d6..a7c59481c 100644
 --- a/ggml/src/ggml-cuda/unary.cuh
 +++ b/ggml/src/ggml-cuda/unary.cuh
 @@ -93,6 +93,11 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

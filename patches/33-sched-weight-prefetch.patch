@@ -1,10 +1,10 @@
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
-index 5ef80da30..56a273822 100644
+index a077e221e..07403a0b1 100644
 --- a/ggml/include/ggml-backend.h
 +++ b/ggml/include/ggml-backend.h
-@@ -355,6 +355,15 @@ extern "C" {
-     // Set a callback to be called for each resulting node during graph compute
-     GGML_API void                 ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backend_sched_eval_callback callback, void * user_data);
+@@ -392,6 +392,17 @@ extern "C" {
+     // Set a callback to be called when the inputs weights of a split are being copied
+     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
  
 +    // Device memory the scheduler may borrow to upload offloaded weights ahead of use, in graphs that
 +    // do not reference it. The epoch changes whenever the first *extent bytes may have been overwritten.
@@ -14,12 +14,14 @@ index 5ef80da30..56a273822 100644
 +    GGML_API void                 ggml_backend_sched_staging_synchronize(void);
 +    // drops the registration if it still names this buffer
 +    GGML_API void                 ggml_backend_sched_clear_staging_area(ggml_backend_buffer_t buffer);
++    // for copy callbacks that the weight prefetch [LLAMA_SCHED_WPF] would bypass, enabled by default
++    GGML_API void                 ggml_backend_sched_set_weight_prefetch(ggml_backend_sched_t sched, bool enable);
 +
-     //
-     // Meta backend
-     //
+     // Set a callback to be called when the compute buffers of a graph are being reallocated
+     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);
+ 
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 49e04991f..ad0d5e5a8 100644
+index 918e028bf..b7abd9a55 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
 @@ -20,6 +20,7 @@
@@ -28,12 +30,13 @@ index 49e04991f..ad0d5e5a8 100644
  #include <algorithm>
 +#include <atomic>
  #include <unordered_map>
+ #include <unordered_set>
  #include <vector>
+@@ -1272,6 +1273,21 @@ struct ggml_backend_sched {
  
-@@ -973,6 +974,20 @@ struct ggml_backend_sched {
- 
-     int debug;
- 
+     // run the GPU work that the next CPU split does not need while the CPU computes [LLAMA_SCHED_PREFETCH]
+     int split_prefetch;
++
 +    // upload the offloaded weights of the next splits while the current one computes [LLAMA_SCHED_WPF=<MiB>]
 +    size_t                wpf_size;
 +    ggml_backend_t        wpf_backend;
@@ -47,12 +50,12 @@ index 49e04991f..ad0d5e5a8 100644
 +    bool                  wpf_tried;
 +    bool                  wpf_off_graph;
 +    bool                  wpf_borrowed;
-+
-     // run the GPU work that the next CPU split does not need while the CPU computes [LLAMA_SCHED_PREFETCH]
-     int prefetch;
-     ggml_backend_event_t prefetch_event[GGML_SCHED_MAX_BACKENDS];
-@@ -1810,6 +1825,186 @@ static bool sched_backend_is_cpu(ggml_backend_t backend) {
-     return ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
++    bool                  wpf_disabled;
+ };
+ 
+ #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
+@@ -2159,6 +2175,191 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
+         ggml_backend_buffer_is_host(t->buffer);
  }
  
 +static ggml_backend_buffer_t g_stage_buf    = NULL;
@@ -113,9 +116,10 @@ index 49e04991f..ad0d5e5a8 100644
 +    return g_stage_epoch.load();
 +}
 +
++// the same inputs that the copy callback narrows to the used experts, see llama_context::sched_copy_experts
 +static bool sched_is_offloaded_weight(ggml_backend_sched_t sched, const struct ggml_backend_sched_split * split, int backend_id, struct ggml_tensor * input) {
-+    if (split->graph.n_nodes == 0 || !input->buffer || (input->flags & GGML_TENSOR_FLAG_INPUT) ||
-+        ggml_backend_buffer_get_usage(input->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS || !ggml_backend_buffer_is_host(input->buffer)) {
++    if (split->graph.n_nodes == 0 || (input->flags & GGML_TENSOR_FLAG_INPUT) || !ggml_backend_sched_is_host_weight(input) ||
++        !sched->hv_tensor_requires_copy[hash_id(input)]) {
 +        return false;
 +    }
 +    const ggml_tensor * node = split->graph.nodes[0];
@@ -140,6 +144,10 @@ index 49e04991f..ad0d5e5a8 100644
 +        sched->wpf_tried = true;
 +        const char * e = getenv("LLAMA_SCHED_WPF");
 +        sched->wpf_size = e ? (size_t) atoll(e) << 20 : 0;
++        if (sched->wpf_size && sched->wpf_disabled) {
++            GGML_LOG_WARN("%s: weight prefetch disabled by the application\n", __func__);
++            sched->wpf_size = 0;
++        }
 +        if (sched->wpf_size) {
 +            ggml_backend_dev_t dev = ggml_backend_get_device(gpu);
 +            sched->wpf_backend = ggml_backend_dev_init(dev, NULL);
@@ -235,11 +243,22 @@ index 49e04991f..ad0d5e5a8 100644
 +    ggml_backend_event_record(sched->wpf_ev_up, sched->wpf_backend);
 +}
 +
- static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
-     GGML_ASSERT(sched);
+ // returns true if the copy is reading asynchronously from host memory, to safely write to the memory a synchronization on the split backend is then needed
+ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
+     const int split_backend_id = split->backend_id;
+@@ -2203,6 +2404,10 @@ static bool ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
+         ggml_backend_synchronize(split_backend);
+     }
+ 
++    if (sched->wpf_n > 0 && sched_wpf_take(sched, split_backend, input, input_cpy)) {
++        return false;
++    }
++
+     if (sched->callback_copy != NULL && ggml_backend_sched_is_host_weight(input) &&
+         sched->callback_copy(split_backend, input, input_cpy, &split->graph, sched->callback_copy_user_data)) {
+         return false;
+@@ -2376,6 +2581,41 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
      struct ggml_backend_sched_split * splits = sched->splits;
-@@ -1819,6 +2014,41 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
-     std::vector<ggml_bitset_t> used_ids;
  
      int prev_backend_id = -1;
 +    sched->wpf_n = 0;
@@ -277,33 +296,22 @@ index 49e04991f..ad0d5e5a8 100644
 +        }
 +        sched->wpf_off_graph = sched->wpf_off_graph || !offload;
 +    }
-     sched->n_prefetched = 0;
  
      for (int split_id = 0; split_id < sched->n_splits; split_id++) {
-@@ -1874,6 +2104,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
-                     ggml_backend_synchronize(split_backend);
-                 }
- 
-+                if (sched->wpf_n > 0 && sched_wpf_take(sched, split_backend, input, input_cpy)) {
-+                    continue;
-+                }
-+
-                 // when offloading MoE weights, we can reduce the amount of data copied by copying only the experts that are used
-                 ggml_tensor * node = split->graph.nodes[0];
-                 if (split->graph.n_nodes > 0 &&
-@@ -2037,6 +2271,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
-                 if (ec != GGML_STATUS_SUCCESS) {
-                     return ec;
-                 }
-+                if (wpf && !sched->wpf_off_graph && !sched_backend_is_cpu(split_backend)) {
+         struct ggml_backend_sched_split * split = &splits[split_id];
+@@ -2419,6 +2659,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+             enum ggml_status ec = GGML_STATUS_SUCCESS;
+             if (!ggml_backend_sched_compute_split_prefetch(sched, split_id, &ec)) {
+                 ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
++                if (ec == GGML_STATUS_SUCCESS && wpf && !sched->wpf_off_graph && !sched_backend_is_cpu(split_backend)) {
 +                    sched_wpf_stage(sched, splits, split_id);
 +                }
              }
-         } else {
-             // similar to ggml_backend_compare_graph_backend
-@@ -2179,6 +2416,15 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
+             if (ec != GGML_STATUS_SUCCESS) {
+                 return ec;
+@@ -2567,6 +2810,15 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
          }
-         ggml_backend_event_free(sched->prefetch_event[b]);
+         ggml_backend_event_free(sched->prefetch_events[b]);
      }
 +    ggml_backend_event_free(sched->wpf_ev_up);
 +    ggml_backend_event_free(sched->wpf_ev_free);
@@ -317,3 +325,32 @@ index 49e04991f..ad0d5e5a8 100644
      ggml_gallocr_free(sched->galloc);
      ggml_free(sched->ctx);
      ggml_hash_set_free(&sched->hash_set);
+@@ -2721,6 +2973,15 @@ void ggml_backend_sched_set_eval_callback(ggml_backend_sched_t sched, ggml_backe
+     sched->callback_eval_user_data = user_data;
+ }
+ 
++void ggml_backend_sched_set_weight_prefetch(ggml_backend_sched_t sched, bool enable) {
++    GGML_ASSERT(sched);
++    sched->wpf_disabled = !enable;
++    if (!enable && sched->wpf_tried && sched->wpf_size > 0) {
++        sched->wpf_size = 0;
++        stage_producer_del(sched->wpf_backend);
++    }
++}
++
+ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {
+     GGML_ASSERT(sched);
+     sched->callback_copy = callback;
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index f33544f87..852d6e106 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -797,6 +797,8 @@ ggml_backend_sched_ptr llama_context::sched_create(const sched_params & params)
+             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
+ 
+     ggml_backend_sched_set_copy_callback(res.get(), sched_copy_experts, this);
++    // the weight prefetch would bypass the experts that sched_copy_experts copies from the MoE cache
++    ggml_backend_sched_set_weight_prefetch(res.get(), moe_cache == nullptr);
+     ggml_backend_sched_set_realloc_callback(res.get(), sched_graph_realloc, this);
+ 
+     return res;

@@ -1,6 +1,6 @@
 # llama-cpp-p100-patches
 
-43 performance patches for [llama.cpp](https://github.com/ggml-org/llama.cpp),
+39 performance patches for [llama.cpp](https://github.com/ggml-org/llama.cpp),
 developed and measured on a **Tesla P100 (GP100, sm_60)**.
 
 日本語版: [README.ja.md](README.ja.md)
@@ -14,8 +14,8 @@ has full-rate HFMA2 — so llama.cpp's quantized matmul paths fall back to
 emulation and cuBLAS, while the one instruction the card is genuinely good at
 goes unused. The patches named `sm60` exploit that asymmetry.
 
-**But only 8 of the 43 are gated to Pascal-era hardware.** One more changes an
-unconditional constant that every GPU sees. The remaining 34 are not
+**But only 7 of the 39 are gated to Pascal-era hardware.** One more changes an
+unconditional constant that every GPU sees. The remaining 31 are not
 hardware-scoped at all — kernel fusions, index-arithmetic fixes, two host-side
 sampler paths, five scheduler patches, two `top_k` paths that avoid sorting a
 whole row, gather kernels whose launch geometry matches the work, and two lookup
@@ -84,11 +84,11 @@ three rounds each): 9B dense pp512 +1.15% / tg64 +0.15%, MoE pp512 −0.03% /
 tg64 +0.47%. That bounds the rebase as a non-regression; it does not restate what
 the set is worth against stock `v0.2.0`.
 
-**The `v0.4.0`, `v0.5.0` and `v0.6.0` rebases add a further gap**: neither the
+**The `v0.4.0`, `v0.5.0`, `v0.6.0` and `v1.1.0` rebases add a further gap**: neither the
 stock-vs-patched table above nor the `v0.2.0` non-regression check has been
-re-taken against the tree that now ships, so both numbers are three unmeasured
-rebases removed from what actually runs. The `v0.5.0` and `v0.6.0` rebases were
-measured against the previous set instead, below.
+re-taken against the tree that now ships, so both numbers are four unmeasured
+rebases removed from what actually runs. The `v0.5.0`, `v0.6.0` and `v1.1.0`
+rebases were measured against the previous set instead, below.
 
 **The `v0.5.0` rebase was measured against the `v0.4.0` set** on the rows 1 and 2
 models (`llama-bench -ngl 99 -fa 1 -p 512 -n 64 -r 3`, four rounds, order
@@ -119,6 +119,31 @@ benchmark (26 questions × 3 haystacks of 40k, 130k and 210k tokens) went 61/78 
 not bit-identical to the `v0.5.0` set (2 of 3 prompts diverge after about 30
 tokens), because upstream's k-pool replaces 44.
 
+**The `v1.1.0` rebase was measured against the `v0.6.0` set** on one P100.
+Wikitext perplexity (80 chunks of 512, a different text from the one
+above) is identical for the `v1.1.0` set and stock `v1.1.0`: 9B 7.9876, 35B-A3B
+6.9541, 27B 6.8231 (the `v0.6.0` set: 8.0158, 6.9540, 6.8311). `llama-bench -p 512
+-n 64 -r 3`, four rounds with the order rotated and a second `v0.6.0` arm as the
+noise floor: 9B pp512 628.1 → 664.3 t/s (+5.8%), tg64 73.09 → 72.78 (−0.4%, the
+second arm also −0.4%); 35B-A3B pp512 476.3 → 748.1 (+57%), tg64 80.00 → 79.49
+(−0.6%, second arm +0.1%); the 27B with CPU offload pp512 101.4 → 102.6, tg64
+16.49 → 16.74 (+1.6%). Greedy output is run-to-run bit-identical on all three
+models, and the 27B fully on the GPU is bit-identical to stock `v1.1.0` (tg 22.2
+vs 13.5 t/s). With MTP (n-max 4, draft count fixed, no logprobs requested) a
+draft-verify step costs 31.73 → 32.75 ms on the 9B and 33.61 → 34.67 ms on the
+35B-A3B (+3.2%; stock `v1.1.0` 47.5 and 54.1 ms). Upstream replaced gated
+delta-net rollback with replay (ggml-org/llama.cpp#31669): the snapshot path that
+24, 26 and 27 had made nearly free is gone, and no patch covers the replay path's
+per-layer gathers yet. On the sparse-attention MoE in a production-style
+configuration (ctx 262,144): at 40k depth decode 17.56 → 18.45 t/s (+5.1%),
+prefill 264.7 → 275.9 t/s; at 210k depth decode 18.23 → 18.18 t/s, prefill 265.0 →
+270.9 t/s; peak VRAM 14,141 → 14,207 MiB. Long-context recall 63/78 → 59/78,
+McNemar exact p = 0.125; all four discordant questions favour the `v0.6.0` set,
+and two runs of the `v1.1.0` set agree on all 78. Greedy output on this model
+diverges from the `v0.6.0` set after 36–49 tokens with the same
+`LLAMA_QWEN4EXP_HC_FOLD`, and the fold changes it on both tags, since prefill
+through the folded weights is not bit-identical (see 42).
+
 **Rows 1 and 2 also predate patches 32–46**, which were developed on the model in
 row 3. Nine of the thirteen are off by default. Of the four that are not, two fire
 only on that one model architecture (42, 45), one changes an MMQ tile for
@@ -145,19 +170,23 @@ time and do not compose.
 
 ## Status
 
-- All 43 patches are generated against llama.cpp **`v0.6.0`**, where they
+- All 39 patches are generated against llama.cpp **`v1.1.0`**, where they
   apply at **zero fuzz and zero offset** (`nix flake check` verifies both, and
   that the file list matches the ordered list in `nix/patches.nix`). The
   `v0.5.0` rebase deleted 43 `fuse-hc-combine`, which upstream's own
   hyper-connection ops made redundant, and the `v0.6.0` rebase deleted 44
   `qwen4exp-qsa-block-key-cache` (upstream now ships its own k-pool for this
   architecture) and 48 `fuse-rms-norm-scale` (upstream fuses `RMS_NORM` + `SCALE`
-  itself); see [docs/patches.md](docs/patches.md).
+  itself), and the `v1.1.0` rebase deleted 08 `mmvq-mmid-batch-sm60` (upstream
+  keeps a quantized `MUL_MAT_ID` on MMVQ for sm_60 itself), 17
+  `norm-register-cache` (upstream's `rms_norm` keeps `x` in registers itself),
+  and 18 `fuse-sibling-nodes` and 26 `cpy-fused-rows` (the runs of `CPY` nodes
+  they worked on are gone from the graph); see [docs/patches.md](docs/patches.md).
   Coming from the `v0.4.0` set, two defaults changed: 42's weight fold now needs
   `LLAMA_QWEN4EXP_HC_FOLD=1`, and on `v0.5.0` the offloaded sparse-attention MoE
   at ctx 262,144 / ubatch 6144 needed `GGML_SCHED_SPLIT_INPUTS_CAP=1` (47) to fit
-  on a 16 GiB card. With this set on `v0.6.0` it fits either way; 47 still
-  takes its compute buffer from 3,402 to 1,976 MiB.
+  on a 16 GiB card. On `v0.6.0` it fit either way; 47 still
+  took its compute buffer from 3,402 to 1,976 MiB.
 - Not submitted upstream. Two are straightforward candidates — 11
   `penalties-direct` and 21 `sched-reset-lazy` are architecture-independent,
   bit-identical, and fall back to the original path on any input they do not
@@ -165,8 +194,7 @@ time and do not compose.
   takes cub's 3-argument form, which the HIP vendor header maps to a
   4-argument macro, and its kernels assume a 32-lane warp throughout, so the
   whole block is guarded off with `#if !defined(GGML_USE_HIP)` and HIP builds
-  keep using upstream's own fallback (its radix top-k above `ncols = 1024`, a
-  full sort at or under it) untouched (see [docs/patches.md](docs/patches.md)).
+  keep using upstream's own dispatch untouched (see [docs/patches.md](docs/patches.md)).
   Nothing but time has kept any of them out.
 - `test-backend-ops` on a P100 with the full set applied on `v0.6.0`: the full
   suite aborts in both the stock and the patched build on an upstream assertion
@@ -198,13 +226,13 @@ time and do not compose.
   its own, which its entry says.
 - Unless a patch says otherwise, its output is **bit-identical** to the
   unpatched build. A few do change output (09 where K needs three of the four
-  warps, 12 at the widths it takes, 15 by design, 31 once the KV cache is
+  warps, 12 at the widths it takes, 15 by design, 28 in the order of the indices it returns (upstream's radix top-k, which it runs ahead of since `v0.7.0`, has no fixed order), 31 once the KV cache is
   longer than its chunk length, 35 where a MUL_MAT_ID moves from MMQ to MMVQ,
   36 where a speculative verify batch stops going through cuBLAS, 39 by
   reduction order, 41 because its permutation is index-ascending where the sort
-  it replaces was value-descending, 45 because gathered attention accumulates in top-k order (and again when the padded flash-attention kernel is taken), 46 because an
+  it replaced was value-descending (and upstream's radix top-k, which it now also runs ahead of, is unordered), 45 because gathered attention accumulates in top-k order (and again when the padded flash-attention kernel is taken), 46 because an
   expert moves between the CPU and the GPU) and say so with the evidence. Of
-  those, 09, 12, 31 and 45 are **on by default**, and 15, 35, 36, 39, 41 and
+  those, 09, 12, 28, 31 and 45 are **on by default**, and 15, 35, 36, 39, 41 and
   46 are not. 22 is the one whose bit-identity is **measured rather than
   argued**: its `n_tokens <= 4` default comes from a dense and an MoE model
   staying identical there, not from a proof that a different compute-buffer
@@ -232,7 +260,6 @@ each was measured against the stack as it stood at the time.
 | 04 | `concat-non-cont-flat` | CUDA | 18.0 → 4.7 µs kernel |
 | 05 | `mmvf-f32-pascal` | pre-Turing | +3.7–4.3% |
 | 07 | `mmvq-moe-rows-sm60` | all archs | +1.9% decode |
-| 08 | `mmvq-mmid-batch-sm60` | pre-Volta | +2.2% |
 | 09 | `mmvq-nwarps-small-k-sm60` | pre-Turing | +1.29% MoE decode |
 | 10 | `mmvq-q8-1-activation-cache` | CUDA | +1.17% / +0.88%, ~0.5% less in this form |
 | 11 | `penalties-direct` | host | +5.3% |
@@ -241,8 +268,6 @@ each was measured against the stack as it stood at the time.
 | 14 | `getrows-narrow-rows` | CUDA | 278 µs → negligible |
 | 15 | `mtp-draft-vocab` | model | +8.3% to −17.4%, set by coverage |
 | 16 | `cpy-fastdiv` | CUDA | −56% kernel, +0.82% |
-| 17 | `norm-register-cache` | CUDA | +0.71% / +0.95% |
-| 18 | `fuse-sibling-nodes` | CUDA | +1.06% |
 | 19 | `fuse-pre-add-rms-norm` | CUDA | +0.70%, **off by default** (`GGML_CUDA_FUSE_PRE_ADD=1`, see docs) |
 | 20 | `fuse-add-unary-mul` | CUDA (delta-net) | +0.72%, **off by default** (`GGML_CUDA_FUSE_ADD_UNARY_MUL=1`, see docs) |
 | 21 | `sched-reset-lazy` | host | +0.94% |
@@ -250,9 +275,8 @@ each was measured against the stack as it stood at the time.
 | 23 | `fuse-gdn-beta-sigmoid` | CUDA (delta-net) | −4,080 launches |
 | 24 | `fuse-gdn-state-gather` | CUDA (delta-net) | 1.4% of decode |
 | 25 | `gdn-gather-single-snapshot` | CUDA (delta-net) | −7.3 ms of copies |
-| 26 | `cpy-fused-rows` | CUDA | 1.9× kernel |
 | 27 | `fuse-concat-gather` | CUDA (delta-net) | +0.74% |
-| 28 | `top-k-partial` | CUDA | 7.6× kernel, ~1.1% of decode |
+| 28 | `top-k-partial` | CUDA | 7.6× kernel, ~1.1% of decode (against the full sort, before `v0.7.0`) |
 | 29 | `mmvq-iq3xxs-grid-smem` | CUDA | +3.1–7.6% decode (dense), bit-identical |
 | 30 | `mmvq-ksigns-smem` | CUDA | +0.2–1.8% decode, −9.3% IQ3_XXS kernel, bit-identical |
 | 31 | `fattn-f16-kv-chunk` | pre-Turing | −960 MiB compute buffer at ctx 262,144 (1,152 → 192), decode unchanged |
@@ -263,7 +287,7 @@ each was measured against the stack as it stood at the time.
 | 36 | `mmvq-chunk-large-batch` | CUDA | −1,166 MiB pool after a speculative batch, **off by default** (`GGML_CUDA_MMVQ_CHUNK_MIN_MIB=<MiB>`) |
 | 37 | `getrows-narrow-batched` | CUDA | −9.4% prefill, bit-identical, **off by default** (`GGML_CUDA_GETROWS_FLAT_MAX=<n>`) |
 | 38 | `getrows-q4-0-block` | CUDA | −10.1% prefill, bit-identical, **off by default** (`GGML_CUDA_GETROWS_Q4_0_BLK=1`) |
-| 39 | `gdn-lanes-per-column` | CUDA (delta-net) | −4.3% prefill, decode untouched (needs ≥32 tokens), **off by default** (`GGML_GDN_LPC=16`) |
+| 39 | `gdn-lanes-per-column` | CUDA (delta-net) | −4.3% prefill (16 lanes against a full warp, before `v0.7.0`; not re-measured against upstream's 8), decode untouched (needs ≥32 tokens), **off by default** (`GGML_GDN_LPC=16`) |
 | 40 | `mmq-iq4-nl-threads` | no DP4A | +3–4% on an IQ4_NL MoE down projection, bit-identical |
 | 41 | `top-k-radix-select` | CUDA | 133 → 74.8 µs at k = 2,051, −2.3% decode (before `v0.6.0`), **off by default** (`GGML_CUDA_TOP_K_SELECT=1`) |
 | 42 | `qwen4exp-hc-exact` | model | bit-identical by default; the original three-change patch was worth −1% decode, not re-measured since; the weight fold is **off by default** (`LLAMA_QWEN4EXP_HC_FOLD=1`) and bit-identical on the decode path |
@@ -301,7 +325,7 @@ llama-cpp-patched = pkgs.llama-cpp.overrideAttrs (old: {
 });
 ```
 
-or use the overlay — apply it **last**, and assume it needs a pristine `v0.6.0`
+or use the overlay — apply it **last**, and assume it needs a pristine `v1.1.0`
 tree, because zero-fuzz patches reject against anything that has already
 rewritten the same lines:
 
@@ -320,7 +344,7 @@ code generation, so the flake pins `cudaPackages_12`.
 ### Without Nix
 
 ```console
-$ git clone --branch v0.6.0 https://github.com/ggml-org/llama.cpp
+$ git clone --branch v1.1.0 https://github.com/ggml-org/llama.cpp
 $ cd llama.cpp
 $ for p in ../llama-cpp-p100-patches/patches/*.patch; do
     patch -p1 -F0 < "$p" || { echo "FAILED: $p"; break; }
@@ -378,7 +402,7 @@ reusable than the patches.
 
 - Tuned for **decode**, specifically single-stream decode with a speculative
   verify batch of 2–5. Large-batch serving was not a target.
-- Patches scoped to `sm_60`, `pre-Volta` or `pre-Turing` change values upstream
+- Patches scoped to `sm_60` or `pre-Turing` change values upstream
   tuned for newer hardware, and `pre-Turing` includes Volta, which was not
   measured. Patch 07 is not gated at all. Measure before using any of them on
   Turing and later.

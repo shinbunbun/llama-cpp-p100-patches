@@ -1,22 +1,26 @@
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 97e0cee70..d804db59e 100644
+index 72ad1b0e3..55eda8544 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -31,6 +31,7 @@
- #include <cstdint>
+@@ -32,6 +32,7 @@
+ #include <cstdlib>
  #include <cstring>
  #include <cmath>
 +#include <fstream>
  #include <functional>
  #include <map>
  #include <numeric>
-@@ -1959,9 +1960,166 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
-         }
-     }
+@@ -2336,6 +2337,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
+ 
+     load_tensors_hadamard();
  
 +    build_draft_head(ml);
 +
      return true;
+ }
+ 
+@@ -2670,6 +2673,167 @@ void llama_model_base::load_tensors_hadamard() {
+             __func__, hdmd.rot.size() + hdmd.inv.size(), hdmd.inv.size(), rotations.size(), sign_tensors.size());
  }
  
 +// Reduced-vocabulary copy of the LM head for the MTP draft pass, from LLAMA_MTP_DRAFT_VOCAB (whitespace-separated
@@ -38,8 +42,14 @@ index 97e0cee70..d804db59e 100644
 +        return;
 +    }
 +
-+    if (output_s != nullptr) {
++    if (output_s != nullptr || get_w_scale(output) != nullptr) {
 +        LLAMA_LOG_WARN("%s: LLAMA_MTP_DRAFT_VOCAB ignored (LM head has a per-tensor scale)\n", __func__);
++        return;
++    }
++
++    // the reduced matmul reads `cur` as is, so a head that expects a rotated input cannot be cropped
++    if (hdmd.rot.count(output) > 0 || hdmd.inv.count(output) > 0) {
++        LLAMA_LOG_WARN("%s: LLAMA_MTP_DRAFT_VOCAB ignored (LM head is Hadamard-folded)\n", __func__);
 +        return;
 +    }
 +
@@ -178,10 +188,10 @@ index 97e0cee70..d804db59e 100644
      const buft_list_t * buft_list_layer = nullptr;
      if (tn.bid != -1) {
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 2243377cc..dc767faf9 100644
+index 62fbda68a..838498ef5 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -666,6 +666,15 @@ struct llama_model {
+@@ -886,6 +886,15 @@ struct llama_model {
      struct ggml_tensor * output_s    = nullptr;
      struct ggml_tensor * output_in_s = nullptr;
  
@@ -197,7 +207,7 @@ index 2243377cc..dc767faf9 100644
      // NextN/MTP model-level projections
      struct ggml_tensor * nextn_proj_pre  = nullptr;
      struct ggml_tensor * nextn_proj_post = nullptr;
-@@ -797,6 +806,10 @@ struct llama_model {
+@@ -1107,6 +1116,10 @@ struct llama_model {
      virtual void load_vocab  (llama_model_loader & ml) = 0;
      virtual bool load_tensors(llama_model_loader & ml) = 0; // returns false if cancelled by progress_callback
  
@@ -209,10 +219,10 @@ index 2243377cc..dc767faf9 100644
      virtual void load_arch_hparams(llama_model_loader & ml) = 0;
      virtual void load_arch_tensors(llama_model_loader & ml) = 0;
 diff --git a/src/models/qwen35.cpp b/src/models/qwen35.cpp
-index ab98744a5..76504eb60 100644
+index 5b05fc63f..debe48f95 100644
 --- a/src/models/qwen35.cpp
 +++ b/src/models/qwen35.cpp
-@@ -651,7 +651,22 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llama_model & model, const llm_gr
+@@ -662,7 +662,23 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
      ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
      ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
      GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
@@ -226,6 +236,7 @@ index ab98744a5..76504eb60 100644
 +        const int64_t n_vocab = model.output->ne[1];
 +
 +        cur = ggml_mul_mat(ctx0, model.draft_head, cur);                            // [n_sub, 1]
++        prec_policy.apply(cur, model.output);
 +        cur = ggml_concat(ctx0, cur, model.draft_ninf, 0);                          // [n_sub + 1, 1]
 +        cur = ggml_reshape_2d(ctx0, cur, 1, model.n_draft_vocab + 1);
 +        cur = ggml_get_rows(ctx0, cur, model.draft_map);                            // [1, n_vocab]
@@ -237,10 +248,10 @@ index ab98744a5..76504eb60 100644
  
      res->t_logits = cur;
 diff --git a/src/models/qwen35moe.cpp b/src/models/qwen35moe.cpp
-index f0f917af7..552a087d0 100644
+index c92b84d9d..3efaa1740 100644
 --- a/src/models/qwen35moe.cpp
 +++ b/src/models/qwen35moe.cpp
-@@ -734,7 +734,21 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llama_model & model, const llm
+@@ -692,7 +692,22 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
      ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
      ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
      GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
@@ -253,6 +264,7 @@ index f0f917af7..552a087d0 100644
 +        const int64_t n_vocab = model.output->ne[1];
 +
 +        cur = ggml_mul_mat(ctx0, model.draft_head, cur);                            // [n_sub, 1]
++        prec_policy.apply(cur, model.output);
 +        cur = ggml_concat(ctx0, cur, model.draft_ninf, 0);                          // [n_sub + 1, 1]
 +        cur = ggml_reshape_2d(ctx0, cur, 1, model.n_draft_vocab + 1);
 +        cur = ggml_get_rows(ctx0, cur, model.draft_map);                            // [1, n_vocab]

@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index c89b3fda6..e352d0917 100644
+index ff3412801..fdfe9faa4 100644
 --- a/ggml/src/ggml-cuda/common.cuh
 +++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1460,6 +1460,41 @@ struct ggml_backend_cuda_context {
+@@ -1412,6 +1412,41 @@ struct ggml_backend_cuda_context {
      std::string name;
      cudaEvent_t copy_event = nullptr;
  
@@ -41,14 +41,14 @@ index c89b3fda6..e352d0917 100644
 +        q8_1_cache_clear();
 +    }
 +
-     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = { { nullptr } };
-     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {nullptr};
-     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {nullptr};
+     cudaStream_t streams[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+     cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
+     void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index e068116f3..00c80df0d 100644
+index c014bbe5b..c031bceb5 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -697,6 +697,8 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -991,6 +991,8 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
      std::unique_lock<std::mutex> lock(ggml_cuda_lock);
      ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
  
@@ -57,7 +57,7 @@ index e068116f3..00c80df0d 100644
      if (copy_event != nullptr) {
          CUDA_CHECK(cudaEventDestroy(copy_event));
      }
-@@ -4522,6 +4524,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -5619,6 +5621,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
  
      ggml_cuda_set_device(cuda_ctx->device);
  
@@ -69,10 +69,10 @@ index e068116f3..00c80df0d 100644
      bool cuda_graph_update_required = false;
      const void * graph_key = nullptr;
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 086ace492..f11148d28 100644
+index 3792e46d7..9967b1867 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -1639,12 +1639,65 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1719,12 +1719,65 @@ void ggml_cuda_mul_mat_vec_q(
      }
  
      const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
@@ -84,7 +84,7 @@ index 086ace492..f11148d28 100644
          const int64_t s11 = src1->nb[1] / ts_src1;
          const int64_t s12 = src1->nb[2] / ts_src1;
          const int64_t s13 = src1->nb[3] / ts_src1;
--        quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1.get(), src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+-        quantize_row_q8_1_cuda(src1_d, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
 +
 +        // The key includes src1->data, not just the tensor pointer: ggml_cuda_mul_mat_id's
 +        // sorted-gather path declares its ggml_tensor inside the per-expert loop, so every expert
@@ -92,8 +92,8 @@ index 086ace492..f11148d28 100644
 +        // with the same token count key-match and the second silently reuses the first one's
 +        // activations.
 +        //
-+        // The gate and up matmuls of an FFN share src1, and quantize_row_q8_1_cuda
-+        // ignores src0->type, so the second quantization is bit-for-bit the first one.  Reuse it
++        // The gate and up matmuls of an FFN share src1, and quantize_row_q8_1_cuda does not
++        // take src0 at all, so the second quantization is bit-for-bit the first one.  Reuse it
 +        // when the stream matches too -- a buffer written on another stream would need an event.
 +        // The cache buffer is shared, so it may only be written on the stream that owns it for
 +        // this graph.  When a second stream runs concurrently, fall back to upstream's per-call
@@ -116,7 +116,7 @@ index 086ace492..f11148d28 100644
 +        } else if (!cacheable) {
 +            src1_q8_1_d = src1_q8_1_scoped.alloc(q8_1_size);
 +
-+            quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1_d, src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
++            quantize_row_q8_1_cuda(src1_d, src1_q8_1_d, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
 +        } else {
 +            if (q8_1_size > ctx.q8_1_cache_cap) {
 +                ctx.q8_1_cache_free();
@@ -126,7 +126,7 @@ index 086ace492..f11148d28 100644
 +            }
 +            src1_q8_1_d = ctx.q8_1_cache_mem;
 +
-+            quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1_d, src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
++            quantize_row_q8_1_cuda(src1_d, src1_q8_1_d, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
 +
 +            ctx.q8_1_cache_src1   = src1;
 +            ctx.q8_1_cache_data   = src1->data;
@@ -140,7 +140,7 @@ index 086ace492..f11148d28 100644
      }
  
      const int64_t s01 = src0->nb[1] / ts_src0;
-@@ -1670,7 +1723,7 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1750,7 +1803,7 @@ void ggml_cuda_mul_mat_vec_q(
      const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
  
      mul_mat_vec_q_switch_type(

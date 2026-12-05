@@ -1,5 +1,5 @@
 diff --git a/common/sampling.cpp b/common/sampling.cpp
-index d9c508049..edbedfd5a 100644
+index 078bfd984..13b40a399 100644
 --- a/common/sampling.cpp
 +++ b/common/sampling.cpp
 @@ -9,6 +9,7 @@
@@ -203,7 +203,7 @@ index d9c508049..edbedfd5a 100644
              }
          }
  
-@@ -438,6 +596,8 @@ struct common_sampler * common_sampler_init(
+@@ -449,6 +607,8 @@ struct common_sampler * common_sampler_init(
          /* .cur_p   = */ {},
          // mix it, the chain and the draft are seeded from this one too
          /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
@@ -212,7 +212,7 @@ index d9c508049..edbedfd5a 100644
      };
  
      return result;
-@@ -522,6 +682,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+@@ -533,6 +693,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
          /* .cur     = */ gsmpl->cur,
          /* .cur_p   = */ gsmpl->cur_p,
          /* .rng     = */ gsmpl->rng,
@@ -221,7 +221,7 @@ index d9c508049..edbedfd5a 100644
      };
  }
  
-@@ -543,6 +705,10 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+@@ -554,6 +716,10 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
      dst->cur_p      = src->cur_p;
      dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
      dst->rng        = src->rng;
@@ -232,7 +232,7 @@ index d9c508049..edbedfd5a 100644
      dst->t_total_us = src->t_total_us;
  }
  
-@@ -612,7 +778,13 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+@@ -624,7 +790,13 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
      auto & chain = gsmpl->chain;
      auto & cur_p = gsmpl->cur_p; // initialized by set_logits
  

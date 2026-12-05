@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 4d343770c..086ace492 100644
+index 3c6ce9ab7..3792e46d7 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -470,8 +470,32 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
+@@ -477,8 +477,32 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
  #endif
  }
  
@@ -36,13 +36,13 @@ index 4d343770c..086ace492 100644
          switch (ncols_dst) {
              case 1:
              case 2:
-@@ -597,10 +621,17 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
-     return 1;
+@@ -640,10 +664,17 @@ static constexpr __host__ __device__ bool mmvq_two_rows_ncols1(ggml_type type) {
+     }
  }
  
--static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
-+static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int table_id, int small_k = 0, int nwarps = 1) {
-     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10) {
+-static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
++static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int ncols_dst, int table_id, int small_k = 0, int nwarps = 1) {
+     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
          switch (ncols_dst) {
              case 1:
 +                if (table_id == MMVQ_PARAMETERS_GENERIC) {
@@ -55,16 +55,17 @@ index 4d343770c..086ace492 100644
                  if (small_k) {
                      return nwarps;
                  }
-@@ -610,7 +641,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int
+@@ -656,9 +687,6 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
                  // so several rows per block pay off.  Decode sweep (9B Q4_0, llama-bench tg32):
                  // 1 -> 46.9 / 2 -> 54.1 (+15.4%) / 4 -> 57.7 (+23.0%) / 8 -> 57.2 t/s.
                  // Turing+ / GCN are not measured here and keep the upstream value.
--                return table_id == MMVQ_PARAMETERS_GENERIC ? 4 : 1;
-+                return 1;
+-                if (table_id == MMVQ_PARAMETERS_GENERIC) {
+-                    return 4;
+-                }
+                 return (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_RDNA1) && mmvq_two_rows_ncols1(type) ? 2 : 1;
              case 2:
              case 3:
-             case 4:
-@@ -634,7 +665,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int
+@@ -718,7 +746,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
      return 1;
  }
  
@@ -73,16 +74,16 @@ index 4d343770c..086ace492 100644
  __launch_bounds__(calc_nwarps(type, ncols_dst, get_device_table_id(), small_k, halve_iters)*ggml_cuda_get_physical_warp_size(), 1)
  static __global__ void mul_mat_vec_q(
          const void * vx_ptr, const void * vy_ptr, const int32_t * ids_ptr, const ggml_cuda_mm_fusion_args_device fusion, float * dst_ptr,
-@@ -1049,7 +1080,7 @@ static __global__ void mul_mat_vec_q_moe(
+@@ -1134,7 +1162,7 @@ static __global__ void mul_mat_vec_q_moe(
  template<ggml_type type>
  static std::pair<dim3, dim3> calc_launch_params(
          const int ncols_dst, const int nrows_x, const int nchannels_dst, const int nsamples_or_ntokens,
 -        const int warp_size, const mmvq_parameter_table_id table_id, const bool small_k = false, const bool halve_iters = false) {
 +        const int warp_size, const mmvq_parameter_table_id table_id, const int small_k = 0, const bool halve_iters = false) {
      const int nwarps = calc_nwarps(type, ncols_dst, table_id, small_k, halve_iters);
-     const int rpb = calc_rows_per_block(ncols_dst, table_id, small_k, nwarps);
+     const int rpb = calc_rows_per_block(type, ncols_dst, table_id, small_k, nwarps);
      const int64_t nblocks = (nrows_x + rpb - 1) / rpb;
-@@ -1058,7 +1089,7 @@ static std::pair<dim3, dim3> calc_launch_params(
+@@ -1143,7 +1171,7 @@ static std::pair<dim3, dim3> calc_launch_params(
      return {block_nums, block_dims};
  }
  
@@ -91,7 +92,7 @@ index 4d343770c..086ace492 100644
  static void mul_mat_vec_q_switch_fusion(
          const void * vx, const void * vy, const int32_t * ids, const ggml_cuda_mm_fusion_args_device fusion, float * dst,
          const uint32_t ncols_x, const uint3 nchannels_y, const uint32_t stride_row_x, const uint32_t stride_col_y,
-@@ -1167,12 +1198,29 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1252,12 +1280,29 @@ static void mul_mat_vec_q_switch_ncols_dst(
      const int     blocks_per_row_x      = ncols_x / qk;
      const int     blocks_per_iter_1warp = vdr * warp_size / qi;
  
@@ -122,7 +123,7 @@ index 4d343770c..086ace492 100644
          constexpr std::array<ggml_type, 2> iq_slow_turing = {
              GGML_TYPE_IQ3_XXS,
              GGML_TYPE_IQ3_S,
-@@ -1181,15 +1229,15 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1266,15 +1311,15 @@ static void mul_mat_vec_q_switch_ncols_dst(
              GGML_TYPE_IQ1_S, GGML_TYPE_IQ1_M,   GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XS,
              GGML_TYPE_IQ2_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S,   GGML_TYPE_IQ4_XS,
          };
@@ -141,7 +142,7 @@ index 4d343770c..086ace492 100644
          if (is_nvidia_turing_plus) {
              if (ncols_dst == 1 &&
                      std::find(iq_slow_turing.begin(), iq_slow_turing.end(), type) != iq_slow_turing.end()) {
-@@ -1201,7 +1249,15 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1286,7 +1331,15 @@ static void mul_mat_vec_q_switch_ncols_dst(
              use = false;
          }
  
@@ -158,7 +159,7 @@ index 4d343770c..086ace492 100644
      };
  
      // Whether doubling nwarps pays off on the ncols_dst == 1 path, where K sets the K loop trip count.
-@@ -1243,11 +1299,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1328,11 +1381,11 @@ static void mul_mat_vec_q_switch_ncols_dst(
  
              // Tag types keep the flags compile-time, so __launch_bounds__ matches what is launched.
              const auto launch = [&](auto small_k_tag, auto halve_iters_tag) {
@@ -173,7 +174,7 @@ index 4d343770c..086ace492 100644
  
                  constexpr bool c_halve_iters = decltype(halve_iters_tag)::value && c_promoted;
  
-@@ -1260,12 +1316,16 @@ static void mul_mat_vec_q_switch_ncols_dst(
+@@ -1345,12 +1398,16 @@ static void mul_mat_vec_q_switch_ncols_dst(
                      stream);
              };
  

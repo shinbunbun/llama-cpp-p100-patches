@@ -1,5 +1,5 @@
 diff --git a/src/llama.cpp b/src/llama.cpp
-index 9beb14841..f4e7a7ec1 100644
+index cee6a7dc4..b06bf4bab 100644
 --- a/src/llama.cpp
 +++ b/src/llama.cpp
 @@ -10,6 +10,7 @@
@@ -10,7 +10,7 @@ index 9beb14841..f4e7a7ec1 100644
  
  #include "ggml.h"
  #include "ggml-cpp.h"
-@@ -497,6 +498,10 @@ struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_mo
+@@ -490,6 +491,10 @@ struct llama_model * llama_model_load_from_file_ptr(FILE * file, struct llama_mo
  }
  
  void llama_model_save_to_file(const struct llama_model * model, const char * path_model) {
@@ -22,7 +22,7 @@ index 9beb14841..f4e7a7ec1 100644
      ms.add_kv_from_model();
      ms.add_tensors_from_model();
 diff --git a/src/models/models.h b/src/models/models.h
-index 387a4adcb..fa5977db8 100644
+index 85b97dda0..dac1d0f0a 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
 @@ -7,6 +7,8 @@
@@ -34,7 +34,7 @@ index 387a4adcb..fa5977db8 100644
  
  class llama_memory_hybrid_idx_context;
  
-@@ -2488,6 +2490,12 @@ struct llama_model_qwen4exp : public llama_model_base {
+@@ -3083,6 +3085,12 @@ struct llama_model_qwen4exp : public llama_model_base {
      llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
  
      class llm_graph_input_kpool;
@@ -47,22 +47,19 @@ index 387a4adcb..fa5977db8 100644
  
      void load_arch_hparams(llama_model_loader & ml) override;
      void load_arch_tensors(llama_model_loader & ml) override;
-@@ -2498,7 +2506,9 @@ struct llama_model_qwen4exp : public llama_model_base {
+@@ -3094,7 +3102,9 @@ struct llama_model_qwen4exp : public llama_model_base {
          // the helpers alone, graph_mtp builds its own body
          struct no_build {};
-         graph(const llama_model & model, const llm_graph_params & params, no_build) :
--            llm_build_delta_net_base(params), model(model) {}
-+            llm_build_delta_net_base(params), model(model) {
+         graph(const llm_graph_params & params, no_build) :
+-            llm_build_delta_net_base(params) {}
++            llm_build_delta_net_base(params) {
 +            static_cast<const llama_model_qwen4exp &>(model).hc_fold();
 +        }
  
          // HC replaces every layer norm: residual is [n_embd, hc, n_tokens]
-         ggml_tensor * build_hc_mix(
-@@ -2514,8 +2524,11 @@ struct llama_model_qwen4exp : public llama_model_base {
-                     ggml_tensor * residual,
-                     ggml_tensor * block_out,
+         struct hc_mix {
+@@ -3117,6 +3127,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                      ggml_tensor * inject,
-+              const ggml_tensor * w_inject,
                              int   il);
  
 +        bool hc_prescaled(const ggml_tensor * w) const;
@@ -71,11 +68,11 @@ index 387a4adcb..fa5977db8 100644
                llm_graph_input_attn_kv * inp_attn,
    const llama_memory_hybrid_idx_context * mctx_hyb,
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 250eb74da..6ef5aa951 100644
+index f77e6f509..f23cc1b40 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -309,6 +309,77 @@ std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const
-     return std::make_unique<graph>(*this, params);
+@@ -347,6 +347,83 @@ static ggml_tensor * hc_stream_mean(ggml_context * ctx, ggml_tensor * x) {
+     return ggml_scale(ctx, acc, 1.0f / (float) hc);
  }
  
 +bool llama_model_qwen4exp::graph::hc_prescaled(const ggml_tensor * w) const {
@@ -137,9 +134,15 @@ index 250eb74da..6ef5aa951 100644
 +    if (!e || !atoi(e) || hparams.dsv4_hc_mult != 4) {
 +        return;
 +    }
++    // the split inject weights are left alone: their SCALE is fused into the hc_post kernel on CUDA,
++    // which needs the SCALE node in the graph. the merged weights share one SCALE that never fuses.
 +    std::vector<ggml_tensor *> ws = { hc_head_down };
 +    for (const auto & l : layers) {
-+        ws.insert(ws.end(), { l.hc_attn_down, l.hc_ffn_down, l.hc_attn_inject, l.hc_ffn_inject });
++        for (ggml_tensor * w : { l.hc_attn_down, l.hc_ffn_down, l.hc_attn_down_inject, l.hc_ffn_down_inject }) {
++            if (w) {
++                ws.push_back(w);
++            }
++        }
 +    }
 +    for (ggml_tensor * w : ws) {
 +        if (qwen4exp_div4_exact(w)) {
@@ -150,21 +153,29 @@ index 250eb74da..6ef5aa951 100644
 +}
 +
  // Hyper-connections keep hc parallel residual streams [n_embd, hc, T] in place of layer norms.
- // Returns the mixed [n_embd, T] stream; `inject` gets the [hc, T] scatter weights.
- ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
-@@ -330,7 +401,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
-     cb(xn, "hc_norm", il);
- 
-     ggml_tensor * lo = build_lora_mm(w_down, xn);
--    lo = ggml_silu(ctx0, ggml_scale(ctx0, lo, 1.0f / (float) hc));
-+    if (!hc_prescaled(w_down)) {
-+        lo = ggml_scale(ctx0, lo, 1.0f / (float) hc);
-+    }
-+    lo = ggml_silu(ctx0, lo);
+ // build_hc_mix returns the mixed [n_embd, T] stream and the [hc, T] scatter weights.
+ llama_model_qwen4exp::graph::hc_mix
+@@ -375,12 +452,17 @@ llama_model_qwen4exp::graph::build_hc_mix(
+         const int64_t n_lo = w_down_inject->ne[1] - hc;
+         ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
+         // scale the combined rows before the split; both lo and inject use 1/hc
+-        lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
++        if (!hc_prescaled(w_down_inject)) {
++            lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
++        }
+         lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
+         inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
+         cb(inject, "hc_inject", il);
+     } else {
+-        lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);
++        lo = build_lora_mm(w_down, xn);
++        if (!hc_prescaled(w_down)) {
++            lo = ggml_scale(ctx0, lo, 1.0f / (float) hc);
++        }
+     }
+     lo = ggml_silu(ctx0, lo);
      ggml_tensor * gate = build_lora_mm(w_up, lo);
-     cb(gate, "hc_gate", il);
- 
-@@ -346,14 +420,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_mix(
+@@ -398,14 +480,14 @@ llama_model_qwen4exp::graph::build_hc_mix(
          gated = ggml_reshape_3d(ctx0, gated, n_embd, hc, nt);
  
          // collapse the streams by their mean
@@ -184,61 +195,14 @@ index 250eb74da..6ef5aa951 100644
          }
          mixed = ggml_scale(ctx0, mixed, 1.0f / (float) hc);
      }
-@@ -371,12 +445,13 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
-         ggml_tensor * residual,
-         ggml_tensor * block_out,
-         ggml_tensor * inject,
-+  const ggml_tensor * w_inject,
-         int           il) {
-     const int64_t hc = hparams.dsv4_hc_mult;
-     const int64_t nt = residual->ne[2];
- 
-     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
--    ggml_tensor * w = ggml_sigmoid(ctx0, ggml_scale(ctx0, inject, 1.0f / (float) hc));
-+    ggml_tensor * w = ggml_sigmoid(ctx0, hc_prescaled(w_inject) ? inject : ggml_scale(ctx0, inject, 1.0f / (float) hc));
-     w = ggml_scale(ctx0, w, 2.0f);
- 
-     ggml_tensor * cur = nullptr;
-@@ -398,9 +473,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
+@@ -450,9 +532,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
  }
  
- llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_params & params) :
--    llm_build_delta_net_base(params), model(model) {
-+    graph(model, params, no_build{}) {
+ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+-    llm_build_delta_net_base(params) {
++    graph(params, no_build{}) {
      const int64_t hc = hparams.dsv4_hc_mult;
 -
      GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
  
-     int sections[4];
-@@ -480,7 +554,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
-             res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
-         }
- 
--        res_hc = build_hc_combine(res_hc, cur, inject, il);
-+        res_hc = build_hc_combine(res_hc, cur, inject, model.layers[il].hc_attn_inject, il);
- 
-         cur = build_hc_mix(res_hc,
-                 model.layers[il].hc_ffn_norm,
-@@ -492,7 +566,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
-         cur = build_layer_ffn(cur, il);
-         cb(cur, "ffn_out", il);
- 
--        res_hc = build_hc_combine(res_hc, cur, inject, il);
-+        res_hc = build_hc_combine(res_hc, cur, inject, model.layers[il].hc_ffn_inject, il);
- 
-         // "l_last" is the layer output name that build_cvec and imatrix look for
-         cb(res_hc, "l_last", il);
-@@ -591,11 +665,11 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
-     ggml_tensor * inject = nullptr;
-     ggml_tensor * cur = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, &inject, il);
-     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, sections, il);
--    res_hc = build_hc_combine(res_hc, cur, inject, il);
-+    res_hc = build_hc_combine(res_hc, cur, inject, layer.hc_attn_inject, il);
- 
-     cur    = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, &inject, il);
-     cur    = build_layer_ffn(cur, il);
--    res_hc = build_hc_combine(res_hc, cur, inject, il);
-+    res_hc = build_hc_combine(res_hc, cur, inject, layer.hc_ffn_inject, il);
- 
-     // the next draft step reads this residual as its h
-     ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
+     auto * inp = build_inp_mem_hybrid();

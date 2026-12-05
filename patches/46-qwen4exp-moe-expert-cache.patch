@@ -1,8 +1,8 @@
 diff --git a/src/models/models.h b/src/models/models.h
-index 0beae2ae2..c525b93f5 100644
+index 5a19b190e..faf355f08 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -2490,6 +2490,15 @@ struct llama_model_qwen4exp : public llama_model_base {
+@@ -3085,6 +3085,15 @@ struct llama_model_qwen4exp : public llama_model_base {
      llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
  
      class llm_graph_input_kpool;
@@ -18,7 +18,7 @@ index 0beae2ae2..c525b93f5 100644
      // hc weights with the 1/hc factor folded in, where that is exact
      mutable std::unordered_set<const ggml_tensor *> hc_prescaled_set;
      mutable std::once_flag hc_fold_once;
-@@ -2611,7 +2620,16 @@ struct llama_model_qwen4exp : public llama_model_base {
+@@ -3208,7 +3217,16 @@ struct llama_model_qwen4exp : public llama_model_base {
  
          ggml_tensor * build_layer_ffn(
                      ggml_tensor * cur,
@@ -37,10 +37,10 @@ index 0beae2ae2..c525b93f5 100644
          ggml_tensor * build_norm_gated(
                      ggml_tensor * input,
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 7a21632a0..8dadabfb8 100644
+index 35518608c..7953ce441 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -472,9 +472,296 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
+@@ -531,13 +531,324 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
      return cur;
  }
  
@@ -105,9 +105,8 @@ index 7a21632a0..8dadabfb8 100644
 +    }
 +};
 +
-+// A miss maps to the shared zero slot, so ids repeat within a token, and the CPU branch carries -1.
-+// Only MMVQ tolerates the former and nothing on the device the latter, so stay below both the MMVQ
-+// ceiling (LLAMA_MMVQ_MMID_MAX) and the size at which CPU weights get offloaded.
++// The CPU branch carries -1, which nothing on the device accepts, so stay below the size at which
++// CPU weights get offloaded, and below the MMVQ ceiling (LLAMA_MMVQ_MMID_MAX).
 +static int64_t moe_cache_max_tok() {
 +    static const int64_t v = [] {
 +        const char * e = getenv("LLAMA_MOE_CACHE_MAXTOK");
@@ -124,6 +123,11 @@ index 7a21632a0..8dadabfb8 100644
 +    return v;
 +}
 +
++// random routing swaps the ids after the router, which build_moe_cached does not reproduce
++static bool moe_cache_active(int64_t n_tokens, const llama_cparams & cparams) {
++    return n_tokens <= moe_cache_max_tok() && !cparams.moe_random_routing;
++}
++
 +llama_model_qwen4exp::moe_cache * llama_model_qwen4exp::moe_cache_get() const {
 +    if (mcache_tried) {
 +        return mcache.get();
@@ -132,8 +136,9 @@ index 7a21632a0..8dadabfb8 100644
 +
 +    const char * e = getenv("LLAMA_MOE_CACHE");
 +    const int64_t n_slot = e ? atoll(e) : 0;
-+    if (n_slot < hparams.n_expert_used(0) || hparams.no_alloc || moe_cache_max_tok() <= 0 ||
-+            hparams.n_expert_groups > 1) {
++    // build_moe_cached reproduces neither grouped routing nor the eps form of the weight normalization
++    if (n_slot < hparams.n_expert_used(0) || no_alloc() || moe_cache_max_tok() <= 0 ||
++            hparams.n_expert_groups > 1 || hparams.expert_weights_norm_eps > 0.0f) {
 +        return nullptr;
 +    }
 +
@@ -142,10 +147,12 @@ index 7a21632a0..8dadabfb8 100644
 +        const auto & l = layers[il];
 +        if (!l.ffn_up_exps || !l.ffn_gate_exps || !l.ffn_down_exps || l.ffn_gate_up_exps ||
 +                l.ffn_up_exps_s || l.ffn_gate_exps_s || l.ffn_down_exps_s ||
++                get_w_scale(l.ffn_up_exps) || get_w_scale(l.ffn_gate_exps) || get_w_scale(l.ffn_down_exps) ||
++                hdmd.rot.count(l.ffn_up_exps) || hdmd.rot.count(l.ffn_gate_exps) || hdmd.rot.count(l.ffn_down_exps) ||
 +                !l.ffn_up_exps->buffer || !ggml_backend_buffer_is_host(l.ffn_up_exps->buffer) ||
 +                !ggml_backend_buffer_is_host(l.ffn_gate_exps->buffer) || !ggml_backend_buffer_is_host(l.ffn_down_exps->buffer) ||
 +                hparams.swiglu_clamp_exp[il] > 1e-6f) {
-+            LLAMA_LOG_WARN("%s: expert cache disabled: layer %lld experts are not all host-side\n", __func__, (long long) il);
++            LLAMA_LOG_WARN("%s: expert cache disabled: layer %lld experts are not all host-side, or are scaled, rotated or clamped\n", __func__, (long long) il);
 +            return nullptr;
 +        }
 +    }
@@ -267,7 +274,7 @@ index 7a21632a0..8dadabfb8 100644
 +    }
 +
 +    bool can_reuse(const llm_graph_params & params) override {
-+        return (params.ubatch.n_tokens <= moe_cache_max_tok()) == active;
++        return moe_cache_active(params.ubatch.n_tokens, params.cparams) == active;
 +    }
 +
 +    const llama_model_qwen4exp & model;
@@ -330,21 +337,26 @@ index 7a21632a0..8dadabfb8 100644
 +};
 +
 +
- llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_params & params) :
-     graph(model, params, no_build{}) {
+ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+     graph(params, no_build{}) {
      const int64_t hc = hparams.dsv4_hc_mult;
 +
      GGML_ASSERT(hparams.n_embd_head_v() == hparams.n_embd_head_k());
- 
-     int sections[4];
-@@ -486,6 +773,15 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
  
      auto * inp = build_inp_mem_hybrid();
  
 +    {
 +        const auto & m = static_cast<const llama_model_qwen4exp &>(model);
-+        if (m.moe_cache_get() != nullptr) {
-+            auto mi = std::make_unique<llm_graph_input_moe_cache>(m, n_tokens <= moe_cache_max_tok());
++        if (cparams.moe_cache_size > 0) {
++            // the MoE cache of the context holds the same experts, and both would take device memory
++            static std::once_flag warned;
++            std::call_once(warned, [] {
++                if (getenv("LLAMA_MOE_CACHE")) {
++                    LLAMA_LOG_WARN("moe_cache_get: expert cache disabled: the context has its own MoE cache\n");
++                }
++            });
++        } else if (m.moe_cache_get() != nullptr) {
++            auto mi = std::make_unique<llm_graph_input_moe_cache>(m, moe_cache_active(n_tokens, cparams));
 +            moe_inp = mi.get();
 +            res->add_input(std::move(mi));
 +        }
@@ -353,16 +365,37 @@ index 7a21632a0..8dadabfb8 100644
      // qwen4exp always builds llama_memory_hybrid_idx, so this downcast is safe
      // the indexer cache inside it is absent when the GGUF has no indexer tensors
      const auto * mctx_hyb = static_cast<const llama_memory_hybrid_idx_context *>(inp->mctx);
-@@ -563,7 +859,7 @@ llama_model_qwen4exp::graph::graph(const llama_model & model, const llm_graph_pa
-                 model.layers[il].hc_ffn_inject,
-                 &inject, il);
+@@ -626,7 +937,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+                 il);
+         cur = ffn_mix.cur;
  
 -        cur = build_layer_ffn(cur, il);
-+        cur = build_layer_ffn(cur, il, inject);
++        cur = build_layer_ffn(cur, il, ffn_mix.inject);
          cb(cur, "ffn_out", il);
  
-         res_hc = build_hc_combine(res_hc, cur, inject, model.layers[il].hc_ffn_inject, il);
-@@ -1450,29 +1746,104 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
+         res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+@@ -817,8 +1128,10 @@ static int64_t qwen4exp_qsa_chunk() {
+ }
+ 
+ uint32_t llama_model_qwen4exp::graph_nodes_extra(const llama_cparams & cparams) const {
++    // build_moe_cached adds the slot lookup, the history copy and a second expert branch to each layer
++    const uint32_t n_moe = getenv("LLAMA_MOE_CACHE") ? 32u*hparams.n_layer_all : 0;
+     if (!qwen4exp_qsa_sparse_enabled()) {
+-        return 0;
++        return n_moe;
+     }
+     uint64_t n_qsa = 0;
+     for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
+@@ -827,7 +1140,7 @@ uint32_t llama_model_qwen4exp::graph_nodes_extra(const llama_cparams & cparams)
+     // build_attn_qsa_sparse adds about 40 nodes per chunk
+     const uint64_t n_tokens = std::min(cparams.n_ctx, cparams.n_ubatch);
+     const uint64_t n_chunks = (n_tokens + qwen4exp_qsa_chunk() - 1) / qwen4exp_qsa_chunk();
+-    return (uint32_t) std::min<uint64_t>(n_qsa*n_chunks*64, UINT32_MAX/2);
++    return (uint32_t) std::min<uint64_t>(n_qsa*n_chunks*64 + n_moe, UINT32_MAX/2);
+ }
+ 
+ // QSA k-pool inputs, shared by the QSA layers: blocks of compress_ratio cells in sequence order, see llama_memory_hybrid_idx
+@@ -1560,26 +1873,105 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn_linear(
      return cur;
  }
  
@@ -384,10 +417,7 @@ index 7a21632a0..8dadabfb8 100644
 -            LLM_FFN_SILU, true,
 -            hparams.expert_weights_scale,
 -            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
--            nullptr, model.layers[il].ffn_gate_up_exps,
--            model.layers[il].ffn_up_exps_s,
--            model.layers[il].ffn_gate_exps_s,
--            model.layers[il].ffn_down_exps_s);
+-            nullptr, model.layers[il].ffn_gate_up_exps);
 -    cb(moe_out, "ffn_moe_out", il);
 +    const int64_t n_embd_ = cur->ne[0];
 +    const int64_t n_tok   = cur->ne[1];
@@ -417,8 +447,7 @@ index 7a21632a0..8dadabfb8 100644
 +        cb(weights, "ffn_moe_weights_scaled", il);
 +    }
 +    ggml_build_forward_expand(gf, weights);
- 
--    // shared experts, as in the Qwen3Next reference
++
 +    if (n_tok > 0) {
 +        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, selected, k, 1, selected->nb[1], 0)),
 +                ggml_view_2d(ctx0, mc->hist, k, 1, mc->hist->nb[1], il*mc->hist->nb[1])));
@@ -450,7 +479,8 @@ index 7a21632a0..8dadabfb8 100644
 +        ggml_build_forward_expand(gf, independent);
 +    }
 +    if (independent2) {
-+        ggml_build_forward_expand(gf, independent2);
++        // the matmul alone: its SCALE has to stay next to the hc_post chain that CUDA fuses it into
++        ggml_build_forward_expand(gf, independent2->op == GGML_OP_SCALE ? independent2->src[0] : independent2);
 +    }
 +    ggml_tensor * experts = ggml_add(ctx0, on_gpu,
 +            branch(layer.ffn_up_exps, layer.ffn_gate_exps, layer.ffn_down_exps, ids_cpu));
@@ -478,7 +508,8 @@ index 7a21632a0..8dadabfb8 100644
 +
 +ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il, ggml_tensor * independent) {
 +    GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
-+
+ 
+-    // shared experts, as in the Qwen3Next reference
 +    ggml_tensor * ffn_shexp = nullptr;
      if (model.layers[il].ffn_up_shexp != nullptr) {
 -        ggml_tensor * ffn_shexp =
@@ -487,7 +518,7 @@ index 7a21632a0..8dadabfb8 100644
              build_ffn(cur,
                  model.layers[il].ffn_up_shexp, NULL, model.layers[il].ffn_up_shexp_s,
                  model.layers[il].ffn_gate_shexp, NULL, model.layers[il].ffn_gate_shexp_s,
-@@ -1490,7 +1861,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -1597,7 +1989,23 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
  
          ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
          cb(ffn_shexp, "ffn_shexp_gated", il);
@@ -504,10 +535,7 @@ index 7a21632a0..8dadabfb8 100644
 +            LLM_FFN_SILU, true,
 +            hparams.expert_weights_scale,
 +            LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, il,
-+            nullptr, model.layers[il].ffn_gate_up_exps,
-+            model.layers[il].ffn_up_exps_s,
-+            model.layers[il].ffn_gate_exps_s,
-+            model.layers[il].ffn_down_exps_s);
++            nullptr, model.layers[il].ffn_gate_up_exps);
 +    cb(moe_out, "ffn_moe_out", il);
  
 +    if (ffn_shexp) {

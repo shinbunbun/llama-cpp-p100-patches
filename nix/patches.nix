@@ -9,7 +9,7 @@
 {
   # Keep in sync with inputs.llama-cpp-src.url in flake.nix -- flake inputs must
   # be literals, so the tag cannot be shared between the two.
-  llamaCppTag = "v0.6.0";
+  llamaCppTag = "v1.1.0";
 
   patches = [
     ../patches/01-vmad-dp4a-sm60.patch
@@ -17,7 +17,6 @@
     ../patches/04-concat-non-cont-flat.patch
     ../patches/05-mmvf-f32-pascal.patch
     ../patches/07-mmvq-moe-rows-sm60.patch
-    ../patches/08-mmvq-mmid-batch-sm60.patch
     ../patches/09-mmvq-nwarps-small-k-sm60.patch
     ../patches/10-mmvq-q8-1-activation-cache.patch
     ../patches/11-penalties-direct.patch
@@ -26,8 +25,6 @@
     ../patches/14-getrows-narrow-rows.patch
     ../patches/15-mtp-draft-vocab.patch
     ../patches/16-cpy-fastdiv.patch
-    ../patches/17-norm-register-cache.patch
-    ../patches/18-fuse-sibling-nodes.patch
     ../patches/19-fuse-pre-add-rms-norm.patch
     ../patches/20-fuse-add-unary-mul.patch
     ../patches/21-sched-reset-lazy.patch
@@ -35,7 +32,6 @@
     ../patches/23-fuse-gdn-beta-sigmoid.patch
     ../patches/24-fuse-gdn-state-gather.patch
     ../patches/25-gdn-gather-single-snapshot.patch
-    ../patches/26-cpy-fused-rows.patch
     ../patches/27-fuse-concat-gather.patch
     ../patches/28-top-k-partial.patch
     ../patches/29-mmvq-iq3xxs-grid-smem.patch

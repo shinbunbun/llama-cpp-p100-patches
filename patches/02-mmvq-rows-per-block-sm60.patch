@@ -1,22 +1,21 @@
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 251577d2f..4d091c272 100644
+index 3549fbe32..c4b38f078 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -580,10 +580,27 @@ static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int
-     if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10) {
-         switch (ncols_dst) {
-             case 1:
--                return small_k ? nwarps : 1;
-+                if (small_k) {
-+                    return nwarps;
-+                }
+@@ -650,10 +650,27 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
+                 if (table_id == MMVQ_PARAMETERS_GB10) {
+                     return type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S ? 2 : 1;
+                 }
 +                // One output row per block re-reads the q8_1 activation row from L2 once per
 +                // output row.  On pre-Turing NVIDIA (measured on GP100/sm_60) MMVQ is limited by
 +                // those loads, not by DRAM bandwidth (32-34% of peak) or by instruction count,
 +                // so several rows per block pay off.  Decode sweep (9B Q4_0, llama-bench tg32):
 +                // 1 -> 46.9 / 2 -> 54.1 (+15.4%) / 4 -> 57.7 (+23.0%) / 8 -> 57.2 t/s.
 +                // Turing+ / GCN are not measured here and keep the upstream value.
-+                return table_id == MMVQ_PARAMETERS_GENERIC ? 4 : 1;
++                if (table_id == MMVQ_PARAMETERS_GENERIC) {
++                    return 4;
++                }
+                 return (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_RDNA1) && mmvq_two_rows_ncols1(type) ? 2 : 1;
              case 2:
              case 3:
              case 4:
