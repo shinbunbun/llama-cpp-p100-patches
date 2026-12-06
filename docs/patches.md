@@ -2,9 +2,9 @@
 
 日本語版: [patches.ja.md](patches.ja.md)
 
-40 patches (39 performance patches and the backport 49), grouped by scope below; the application order is the file
+41 patches (39 performance patches, the backport 49 and the parser fix 50), grouped by scope below; the application order is the file
 numbering. Order matters: several touch the same files, and later ones build
-on earlier ones. All 40 are generated against llama.cpp `v1.1.0`, where they
+on earlier ones. All 41 are generated against llama.cpp `v1.1.0`, where they
 apply at zero fuzz and zero offset (see [patches.nix](../nix/patches.nix)
 and the top-level README for the current `llamaCppTag`).
 
@@ -38,7 +38,7 @@ Patch numbers are not reused.
 
 Every patch carries its full reasoning — including the measurements that
 justify it and the alternatives that were tried and rejected — in the comments
-it adds to the source. This page is the index. Patches 32–47 are the exception:
+it adds to the source. This page is the index. Patches 32–47, 49 and 50 are the exception:
 their measurements live on this page rather than in the source.
 
 **Scope** classifies who benefits:
@@ -53,6 +53,7 @@ their measurements live on this page rather than in the source.
 | `CUDA (delta-net)` | Architecture-independent, but only fires for models with a gated delta-net block (Qwen3-Next, Qwen3.5, Qwen3.8-Flash-Next and the other architectures in the same filter). |
 | `host` | CPU-side; the faster the GPU, the larger the share. |
 | `model` | Depends on a model architecture, not on hardware. |
+| `parser` | The server's chat-output parser: every model on that parser, any hardware. |
 
 Unless stated otherwise, output is **bit-identical** to the unpatched build.
 
@@ -1415,7 +1416,7 @@ Upstream's limits carry over as well. The Qwen4 template takes `low`, `high`,
 an effort other than `off` when `enable_thinking` is false; and
 `reasoning_effort="off"` loses to an `enable_thinking: true` in
 `chat_template_kwargs`. A tool argument that contains a `</parameter>` line is
-cut there, and one that is a single newline takes the markup after it.
+cut there; 50 fixes the one that is a single newline.
 
 Measured on the P100 with a UD-IQ4_XS file at ctx 262,144, q4_0 KV, ubatch
 6144, `--n-cpu-moe 40` and
@@ -1428,3 +1429,42 @@ variables decodes 17.7–20.1 t/s at 40k with `--n-cpu-moe 40` (7,009 MiB peak)
 and 23.3–23.8 t/s with `--n-cpu-moe 22` (18 expert layers on the GPU,
 14,325 MiB after load); at 210k, measured with `--n-cpu-moe 40` only,
 10.3–11.4 t/s.
+
+## Chat parser
+
+### 50 · `qwen3-coder-empty-string-arg` — `parser`
+
+Not a performance patch, and not upstream yet: the parser half of
+ggml-org/llama.cpp#33772, which is still open. The qwen3-coder tool-call
+parser expects a string argument as `<parameter=name>\n…\n</parameter>`. A
+model that writes an empty value as `<parameter=name>\n</parameter>` leaves
+no closing sequence of its own, so the parser reads on to the next one and the
+argument becomes the markup in between (ggml-org/llama.cpp#33752). In an edit
+tool that is the replacement text: the call succeeds and writes
+`</parameter>\n</function>\n</tool_call>…` into the file. The patch takes the
+newline after the opening tag as an optional lead instead of part of the tag,
+so that form parses as an empty string.
+
+Qwen4-35B-A3B writes empty values that way some of the time, with thinking on
+or off. On the seven tool-call scenarios used for 49, before the patch an edit
+with an empty or single-newline replacement took the following markup as its
+value in four sessions. With it, 140 scenario runs (four seeds each of
+thinking on and off, streamed and not, and the server default) made 365
+calls, none of which took markup into an argument and none of which failed to
+parse; of the 37 edits in the two replacement scenarios, 36
+carried an empty string and one a two-line replacement the model chose instead. The `</parameter>` cut listed under 49 is a separate
+limit and still happens.
+
+What it costs, on every model that uses this parser:
+
+- `<parameter=name>\n</parameter>` is read as empty, so a model that writes a
+  single newline in that form loses it. The canonical form of one newline,
+  `<parameter=name>\n\n\n</parameter>`, still parses as `"\n"`.
+- A value whose first line is `</parameter>` is read as empty; before the
+  patch it parsed.
+- The newline after the opening tag is no longer forced by the grammar. On an
+  argument that takes a string or another type, a model that omits it gets the
+  number, null or object back as a string.
+
+The tests of #33772 are left out. The patch goes away once the base carries
+upstream's fix.
