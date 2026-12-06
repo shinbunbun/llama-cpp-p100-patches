@@ -1,0 +1,110 @@
+diff --git a/common/parsers/qwen3-coder.cpp b/common/parsers/qwen3-coder.cpp
+index c943b93f3..3256660fc 100644
+--- a/common/parsers/qwen3-coder.cpp
++++ b/common/parsers/qwen3-coder.cpp
+@@ -20,12 +20,30 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+ 
+     auto is_qwen3_coder  = !supports_reasoning;
+ 
++    // Compact reasoning: "<think>" + reasoning + "</think>" + content with no separators (Qwen4), unlike the
++    // "<think>\n...\n</think>\n\n" of Qwen3.5. The template shows it when thinking is turned off.
++    bool compact_think = false;
++    if (supports_reasoning) {
++        autoparser::generation_params probe;
++        probe.messages              = json::array({ { { "role", "user" }, { "content", "x" } } });
++        probe.add_generation_prompt = true;
++        probe.enable_thinking       = false;
++        try {
++            compact_think = string_ends_with(common_chat_template_generation_prompt(tmpl, probe), "<think></think>");
++        } catch (const std::exception &) {
++            // a template that cannot render without thinking keeps the default layout
++        }
++    }
++
+     if (supports_reasoning) {
+         data.thinking_start_tag = "<think>";
+         // Support both </think> and <tool_call> as reasoning end sequences.
+         // The newline variant comes first so it is included in the forced message
+         // <function= is omitted, as it is a workaround for Qwen3-Coder which is not a thinking model
+         data.thinking_end_tags = { "\n</think>", "</think>", "<tool_call>" };
++        if (compact_think) {
++            data.thinking_end_tags = { "</think>", "<tool_call>" };
++        }
+         data.preserved_tokens.insert(data.preserved_tokens.end(), { "<think>", "</think>" });
+     }
+ 
+@@ -33,6 +51,7 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+         { COMMON_CHAT_ROLE_ASSISTANT, "<|im_start|>assistant"             },
+         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>user\n<tool_response>" }, // Qwen3-Coder, Qwen3.5, Nemotron Nano 3
+         { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool_response"         }, // StepFun-3.5-Flash
++        { COMMON_CHAT_ROLE_TOOL,      "<|im_start|>tool\n"                }, // Qwen4
+         { COMMON_CHAT_ROLE_USER,      "<|im_start|>user"                  },
+         { COMMON_CHAT_ROLE_SYSTEM,    "<|im_start|>system"                },
+     };
+@@ -47,9 +66,9 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+ 
+         data.generation_prompt = GEN_PREFIX;
+         if (supports_reasoning) {
+-            data.generation_prompt += "<think>\n" + msg.reasoning_content;
++            data.generation_prompt += (compact_think ? "<think>" : "<think>\n") + msg.reasoning_content;
+             if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+-                data.generation_prompt += "\n</think>\n\n";
++                data.generation_prompt += compact_think ? "</think>" : "\n</think>\n\n";
+             }
+         }
+         if (inputs.continue_final_message == COMMON_CHAT_CONTINUATION_CONTENT) {
+diff --git a/src/llama-vocab.cpp b/src/llama-vocab.cpp
+index 674daaa23..8b9356684 100644
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -2582,6 +2582,11 @@ void llama_vocab::impl::load(llama_model_loader & ml, const LLM_KV & kv) {
+                     tokenizer_pre == "qwen35") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
+                 clean_spaces = false;
++            } else if (
++                    tokenizer_pre == "qwen4") {
++                pre_type = LLAMA_VOCAB_PRE_TYPE_QWEN35;
++                ignore_merges = true;
++                clean_spaces = false;
+             } else if (
+                 tokenizer_pre == "stablelm2") {
+                 pre_type = LLAMA_VOCAB_PRE_TYPE_STABLELM2;
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 7953ce441..45b2bafaa 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -166,6 +166,7 @@ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
+     }
+ 
+     switch (hparams.n_layer()) {
++        case 40: type = LLM_TYPE_35B_A3B; break;
+         case 48: type = LLM_TYPE_A3B; break;
+         default: type = LLM_TYPE_UNKNOWN;
+     }
+@@ -225,7 +226,7 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+     auto load_block = [&](int il, int flags) {
+         auto & layer = layers[il];
+ 
+-        const int64_t n_ff_exp   = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / n_expert_used;
++        const int64_t n_ff_exp   = hparams.n_ff_exp() ? hparams.n_ff_exp() : n_ff / std::max<int64_t>(n_expert_used, 1);
+         const int64_t n_ff_shexp = hparams.n_ff_shexp ? hparams.n_ff_shexp : n_ff;
+ 
+         const int64_t head_k_dim = hparams.ssm_d_state;
+diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
+index 8bceea6aa..2032657bf 100644
+--- a/tools/server/server-common.cpp
++++ b/tools/server/server-common.cpp
+@@ -1639,11 +1639,11 @@ json oaicompat_chat_params_parse(
+         throw std::invalid_argument("invalid type for \"enable_thinking\" (expected boolean, got string)");
+     }
+ 
+-    // Parse the OAI "reasoning_effort" field; "none" disables reasoning.
++    // Parse the OAI "reasoning_effort" field; "none" (or "off") disables reasoning.
+     if (body.contains("reasoning_effort")) {
+         auto reasoning_effort = json_value(body, "reasoning_effort", std::string(""));
+         const auto levels = caps.at("reasoning_effort_levels").get<std::vector<std::string>>();
+-        if (reasoning_effort == "none") {
++        if (reasoning_effort == "none" || reasoning_effort == "off") {
+             inputs.enable_thinking = false;
+             // Some models use reasoning_effort = none and some throw an exception, so check the model's list of effort levels first
+             if (std::find(levels.begin(), levels.end(), reasoning_effort) != levels.end()) {

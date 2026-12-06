@@ -1,7 +1,8 @@
 # llama-cpp-p100-patches
 
 [llama.cpp](https://github.com/ggml-org/llama.cpp) の性能パッチ 39 本。
-**Tesla P100 (GP100, sm_60)** 上で開発し、実測した。
+**Tesla P100 (GP100, sm_60)** 上で開発し、実測した。これとは別に、現在の土台で新しいモデルを
+読めるようにするバックポートが 1 本ある (49)。
 
 English: [README.md](README.md)
 
@@ -153,7 +154,7 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 
 ## 状態
 
-- 39 本すべてを llama.cpp **`v1.1.0`** に対して生成しており、**fuzz 0・オフセット 0**
+- 40 本すべてを llama.cpp **`v1.1.0`** に対して生成しており、**fuzz 0・オフセット 0**
   で適用できる (`nix flake check` がこの両方と、`nix/patches.nix` の順序付きリストが
   `patches/` の中身と一致することを検証する)。`v0.5.0` へのリベースで 43 `fuse-hc-combine`
   を削除した。upstream 自身の hyper-connection 用 op で不要になったためである。
@@ -260,6 +261,7 @@ GPU、`llama-bench -fa 1 -ctk q4_0 -ctv q4_0`、アームの順序をローテ�
 | 45 | `qwen4exp-qsa-sparse-gather` | model | ctx 262,144 / ubatch 6144、47 併用で計算バッファ 12,910 → 1,976 MiB (密経路は 16 GB に載らない)。`LLAMA_QSA_PAD=1` で prefill −7.0% (`v0.5.0` で測定)。出力は変わる |
 | 46 | `qwen4exp-moe-expert-cache` | model | 60 スロットで 40k decode 51.0 ms/token (48 スロットでは 55.2)、**既定オフ** (`LLAMA_MOE_CACHE=<slots>`) |
 | 47 | `sched-split-inputs-cap` | host | ctx 262,144 / ubatch 6144 の計算バッファ 3,402 → 1,976 MiB、**既定オフ** (`GGML_SCHED_SPLIT_INPUTS_CAP=1`) |
+| 49 | `qwen4-35b-a3b-backport` | model | 性能パッチではない。上流 #33626 (語彙・パーサ・サーバーの `reasoning_effort="off"`。後ろ 2 つは他のモデルにも届く) をバックポートし、`v1.1.0` で Qwen4-35B-A3B を読めるようにする。`v1.1.1` 以降へのリベースで削除 |
 
 19・20 は既定オフである。表中の数値はそれぞれ単独で dense モデルを対象に測ったもので、
 両方を有効にすると **35B-A3B MoE の decode で +2.36%** になる (同一ビルドで 2 つの環境変数

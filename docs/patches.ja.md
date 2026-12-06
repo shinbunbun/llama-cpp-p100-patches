@@ -2,9 +2,9 @@
 
 English: [patches.md](patches.md)
 
-39 本のパッチ。以下は適用範囲ごとに章立てしてあり、適用順はファイル名の番号である。
+40 本のパッチ（性能パッチ 39 本とバックポートの 49）。以下は適用範囲ごとに章立てしてあり、適用順はファイル名の番号である。
 **順序には意味がある。** 複数のパッチが同じファイルに触り、後のものが前のものの上に
-成り立っている。39 本すべてを llama.cpp `v1.1.0` に対して生成しており、fuzz 0・
+成り立っている。40 本すべてを llama.cpp `v1.1.0` に対して生成しており、fuzz 0・
 オフセット 0 で適用できる（現在の `llamaCppTag` は [patches.nix](../nix/patches.nix)
 とトップレベル README を参照）。
 
@@ -1212,3 +1212,41 @@ MMQ は共有ゼロスロットが作る重複 ID を 1 本に畳んでしまう
 すべて入れない場合は 59/78 だが、この 2 つは 1 回の実験ではない。59/78 はパッチ投入前の
 本番ビルド、62/78 は開発中の 56 スロット構成での測定で、p ≥ 0.5 は その間にある 59/78 対
 61/78 の比較の値である。公開ビルドで採点し直してはいない。
+
+### 49 · `qwen4-35b-a3b-backport` — `model`
+
+性能パッチではない。上流の Qwen4-35B-A3B 対応（ggml-org/llama.cpp#33626、最初の
+リリースは `v1.1.1`）のうち、`v1.1.0` のビルドがこのモデルを読み込んで配信するのに
+要る部分だけを持ってくる。`qwen4` の pre-tokenizer、qwen3-coder パーサの compact な
+`<think></think>` と `tool` ロールの扱い、サーバーの `reasoning_effort="off"`、
+`qwen4exp` の 40 層形状のモデル種別ラベル、expert を持たないファイルで 0 除算に
+ならないためのガードである。このモデルは Qwen3.8-Flash-Next と同じ `qwen4exp`
+アーキテクチャなので、42 と 45〜47 はそのまま効く。#33626 の変換器・チャット
+テンプレートのファイル・dense FFN の経路・テストは含めていない。上流で変換した
+GGUF は自分のテンプレートを持っておりそのまま読める。dense の Qwen4 は、expert の
+テンソルが無いとして読み込み時に拒否される。`v1.1.1` 以降へのリベースで消える。
+
+変更のうち 2 つは、上流と同じく他のモデルにも届く。qwen3-coder パーサを使うモデルで、
+thinking オフ時の生成プロンプトが `<think></think>` で終わるテンプレートは compact と
+判定される。Nemotron 3 Nano がこれに当たるが、thinking オン時は `<think>\n` と書く
+テンプレートである。`reasoning_effort="off"` はどのモデルでも `"none"` と同じ扱いに
+なり、`enable_thinking` を false にして effort を落とす。`enable_thinking` を読まない
+テンプレートは、未知の effort ではなく既定の effort で描画される。
+
+上流の制約もそのまま残る。Qwen4 のテンプレートが受けるのは `low`・`high`・`xhigh`・
+`off` で、それ以外の `reasoning_effort` は HTTP 400 になる。`enable_thinking` が false の
+ときは `off` 以外の effort を拒否する。`reasoning_effort="off"` は
+`chat_template_kwargs` の `enable_thinking: true` に負ける。ツールの引数は、
+`</parameter>` だけの行を含むとそこで切れ、改行 1 つだけだと後続のマークアップを
+取り込む。
+
+P100 で UD-IQ4_XS を ctx 262,144・q4_0 KV・ubatch 6144・`--n-cpu-moe 40` と
+`LLAMA_QSA_CHUNK=64 LLAMA_QSA_PAD=1 LLAMA_MMVQ_MMID_MAX=31 LLAMA_MOE_CACHE=120 LLAMA_MOE_CACHE_MAXTOK=31 LLAMA_MOE_CACHE_INTERVAL=128 LLAMA_SCHED_PREFETCH=1 LLAMA_SCHED_WPF=1000 GGML_OP_OFFLOAD_MIN_BATCH=768 GGML_CUDA_TOP_K_SELECT=1 GGML_CUDA_GETROWS_FLAT_MAX=64 GGML_CUDA_GETROWS_Q4_0_BLK=1 GGML_GDN_LPC=16 LLAMA_QWEN4EXP_HC_FOLD=1 GGML_SCHED_SPLIT_INPUTS_CAP=1`
+で測ると、40k の decode は 5 セッションで 30.3〜39.2 t/s（最も静かな回で 38.0〜39.2、
+ホストのロードアベレージが 24 の回で 30.3。expert はホスト側で計算するので、CPU が
+他に使われていると下がる）、210k は
+1 セッションで 33.3〜33.7 t/s、冷 prefill は 562 / 537 t/s、ピークは 13,843 MiB だった。
+同じファイルを無改変の `v1.1.1`・ubatch 2048・環境変数なしで動かすと、40k の decode は
+`--n-cpu-moe 40` で 17.7〜20.1 t/s（ピーク 7,009 MiB）、`--n-cpu-moe 22`（expert 18 層を
+GPU、ロード直後 14,325 MiB）で 23.3〜23.8 t/s である。210k は `--n-cpu-moe 40` でしか
+測っておらず、10.3〜11.4 t/s だった。
