@@ -1,7 +1,8 @@
 # llama-cpp-p100-patches
 
 39 performance patches for [llama.cpp](https://github.com/ggml-org/llama.cpp),
-developed and measured on a **Tesla P100 (GP100, sm_60)**.
+developed and measured on a **Tesla P100 (GP100, sm_60)**, and one backport
+(49) that lets the current base load a newer model.
 
 日本語版: [README.ja.md](README.ja.md)
 
@@ -170,7 +171,7 @@ time and do not compose.
 
 ## Status
 
-- All 39 patches are generated against llama.cpp **`v1.1.0`**, where they
+- All 40 patches are generated against llama.cpp **`v1.1.0`**, where they
   apply at **zero fuzz and zero offset** (`nix flake check` verifies both, and
   that the file list matches the ordered list in `nix/patches.nix`). The
   `v0.5.0` rebase deleted 43 `fuse-hc-combine`, which upstream's own
@@ -294,6 +295,7 @@ each was measured against the stack as it stood at the time.
 | 45 | `qwen4exp-qsa-sparse-gather` | model | compute buffer 12,910 → 1,976 MiB at ctx 262,144 / ubatch 6144 with 47 (dense does not fit on 16 GB); −7.0% prefill with `LLAMA_QSA_PAD=1` (on `v0.5.0`); output changes |
 | 46 | `qwen4exp-moe-expert-cache` | model | decode 51.0 ms/token at 40k on 60 slots (55.2 on 48), **off by default** (`LLAMA_MOE_CACHE=<slots>`) |
 | 47 | `sched-split-inputs-cap` | host | compute buffer at ctx 262,144 / ubatch 6144 3,402 → 1,976 MiB, **off by default** (`GGML_SCHED_SPLIT_INPUTS_CAP=1`) |
+| 49 | `qwen4-35b-a3b-backport` | model | not a performance patch: loads Qwen4-35B-A3B on `v1.1.0` by backporting upstream #33626 (vocabulary, parser and the server's `reasoning_effort="off"`, the last two of which reach other models too); dropped at the rebase onto `v1.1.1` or later |
 
 Patches 19 and 20 are off by default. Their per-patch figures above were
 measured individually on a dense model; enabling both together is worth

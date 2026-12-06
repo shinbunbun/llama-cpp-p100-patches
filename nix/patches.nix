@@ -51,5 +51,6 @@
     ../patches/45-qwen4exp-qsa-sparse-gather.patch
     ../patches/46-qwen4exp-moe-expert-cache.patch
     ../patches/47-sched-split-inputs-cap.patch
+    ../patches/49-qwen4-35b-a3b-backport.patch
   ];
 }

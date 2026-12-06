@@ -2,9 +2,9 @@
 
 日本語版: [patches.ja.md](patches.ja.md)
 
-39 patches, grouped by scope below; the application order is the file
+40 patches (39 performance patches and the backport 49), grouped by scope below; the application order is the file
 numbering. Order matters: several touch the same files, and later ones build
-on earlier ones. All 39 are generated against llama.cpp `v1.1.0`, where they
+on earlier ones. All 40 are generated against llama.cpp `v1.1.0`, where they
 apply at zero fuzz and zero offset (see [patches.nix](../nix/patches.nix)
 and the top-level README for the current `llamaCppTag`).
 
@@ -1386,3 +1386,45 @@ two ends are not one experiment: 59/78 is the pre-patch production build, 62/78
 was taken during development on a 56-slot configuration, and the p ≥ 0.5 figure
 comes from the 59/78-against-61/78 comparison in between. Nothing here was
 re-scored on the published build.
+
+### 49 · `qwen4-35b-a3b-backport` — `model`
+
+Not a performance patch. It backports the part of upstream's Qwen4-35B-A3B
+support (ggml-org/llama.cpp#33626, first released in `v1.1.1`) that a `v1.1.0`
+build needs to load and serve the model: the `qwen4` pre-tokenizer, the compact
+`<think></think>` and `tool` role handling in the qwen3-coder parser,
+`reasoning_effort="off"` in the server, the model type label of the 40-layer
+`qwen4exp` shape, and the guard that keeps a file without experts from
+dividing by zero. The model shares the `qwen4exp` architecture with
+Qwen3.8-Flash-Next, so 42 and 45–47 apply to it unchanged. The converter, the
+chat template file, the dense-FFN path and the tests of #33626 are left out:
+GGUFs converted upstream carry their own template and load as they are, and a
+dense Qwen4 file is refused at load for its missing expert tensors. The patch
+goes away at the rebase onto `v1.1.1` or later.
+
+Two of its changes reach other models, exactly as they do upstream. Any model
+on the qwen3-coder parser whose template ends the generation prompt with
+`<think></think>` when thinking is off is treated as compact; Nemotron 3 Nano
+is one, although it writes `<think>\n` when thinking is on.
+`reasoning_effort="off"` is handled like `"none"` on every model: it sets
+`enable_thinking` to false and drops the effort, so a template that does not
+read `enable_thinking` renders its default effort instead of an unknown one.
+
+Upstream's limits carry over as well. The Qwen4 template takes `low`, `high`,
+`xhigh` and `off`, so any other `reasoning_effort` is an HTTP 400; it rejects
+an effort other than `off` when `enable_thinking` is false; and
+`reasoning_effort="off"` loses to an `enable_thinking: true` in
+`chat_template_kwargs`. A tool argument that contains a `</parameter>` line is
+cut there, and one that is a single newline takes the markup after it.
+
+Measured on the P100 with a UD-IQ4_XS file at ctx 262,144, q4_0 KV, ubatch
+6144, `--n-cpu-moe 40` and
+`LLAMA_QSA_CHUNK=64 LLAMA_QSA_PAD=1 LLAMA_MMVQ_MMID_MAX=31 LLAMA_MOE_CACHE=120 LLAMA_MOE_CACHE_MAXTOK=31 LLAMA_MOE_CACHE_INTERVAL=128 LLAMA_SCHED_PREFETCH=1 LLAMA_SCHED_WPF=1000 GGML_OP_OFFLOAD_MIN_BATCH=768 GGML_CUDA_TOP_K_SELECT=1 GGML_CUDA_GETROWS_FLAT_MAX=64 GGML_CUDA_GETROWS_Q4_0_BLK=1 GGML_GDN_LPC=16 LLAMA_QWEN4EXP_HC_FOLD=1 GGML_SCHED_SPLIT_INPUTS_CAP=1`:
+decode 30.3–39.2 t/s at 40k over five sessions (38.0–39.2 in the quietest,
+30.3 with the host at a load average of 24: the experts run on the host, so
+the figure moves with whatever else the CPU is doing) and 33.3–33.7 t/s at 210k in one, cold prefill 562 / 537 t/s, 13,843 MiB
+peak. Stock `v1.1.1` with the same file, ubatch 2048 and no environment
+variables decodes 17.7–20.1 t/s at 40k with `--n-cpu-moe 40` (7,009 MiB peak)
+and 23.3–23.8 t/s with `--n-cpu-moe 22` (18 expert layers on the GPU,
+14,325 MiB after load); at 210k, measured with `--n-cpu-moe 40` only,
+10.3–11.4 t/s.
