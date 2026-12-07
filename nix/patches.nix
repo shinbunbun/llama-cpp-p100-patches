@@ -52,5 +52,6 @@
     ../patches/46-qwen4exp-moe-expert-cache.patch
     ../patches/47-sched-split-inputs-cap.patch
     ../patches/49-qwen4-35b-a3b-backport.patch
+    ../patches/50-qwen3-coder-empty-string-arg.patch
   ];
 }

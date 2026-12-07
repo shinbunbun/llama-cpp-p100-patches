@@ -2,9 +2,9 @@
 
 English: [patches.md](patches.md)
 
-40 本のパッチ（性能パッチ 39 本とバックポートの 49）。以下は適用範囲ごとに章立てしてあり、適用順はファイル名の番号である。
+41 本のパッチ（性能パッチ 39 本、バックポートの 49、パーサ修正の 50）。以下は適用範囲ごとに章立てしてあり、適用順はファイル名の番号である。
 **順序には意味がある。** 複数のパッチが同じファイルに触り、後のものが前のものの上に
-成り立っている。40 本すべてを llama.cpp `v1.1.0` に対して生成しており、fuzz 0・
+成り立っている。41 本すべてを llama.cpp `v1.1.0` に対して生成しており、fuzz 0・
 オフセット 0 で適用できる（現在の `llamaCppTag` は [patches.nix](../nix/patches.nix)
 とトップレベル README を参照）。
 
@@ -35,7 +35,7 @@ English: [patches.md](patches.md)
 パッチ番号は再利用しない。
 
 各パッチの根拠は、それを裏づける実測値と**試したうえで棄却した代案**を含めて、パッチが
-ソースに追加するコメントに全部書いてある。このページはその索引である。パッチ 32〜47 は
+ソースに追加するコメントに全部書いてある。このページはその索引である。パッチ 32〜47 と 49・50 は
 例外で、測定値はソースではなくこのページにある。
 
 **適用範囲**は、そのパッチで得をするのが誰かの分類である:
@@ -50,6 +50,7 @@ English: [patches.md](patches.md)
 | `CUDA (delta-net)` | アーキテクチャ非依存だが、gated delta-net を持つモデル (Qwen3-Next、Qwen3.5、Qwen3.8-Flash-Next と同じフィルタに入る他のアーキテクチャ) でしか発火しない |
 | `host` | CPU 側。GPU が速いほど比率が上がる |
 | `model` | ハードウェアではなくモデルアーキテクチャに依存する |
+| `parser` | サーバーのチャット出力パーサ。そのパーサを使う全モデルに、ハードウェアを問わず効く |
 
 明記がない限り、出力は無パッチ版と**ビット一致**する。
 
@@ -1237,8 +1238,7 @@ thinking オフ時の生成プロンプトが `<think></think>` で終わるテ�
 `off` で、それ以外の `reasoning_effort` は HTTP 400 になる。`enable_thinking` が false の
 ときは `off` 以外の effort を拒否する。`reasoning_effort="off"` は
 `chat_template_kwargs` の `enable_thinking: true` に負ける。ツールの引数は、
-`</parameter>` だけの行を含むとそこで切れ、改行 1 つだけだと後続のマークアップを
-取り込む。
+`</parameter>` だけの行を含むとそこで切れる。改行 1 つだけの引数は 50 が直す。
 
 P100 で UD-IQ4_XS を ctx 262,144・q4_0 KV・ubatch 6144・`--n-cpu-moe 40` と
 `LLAMA_QSA_CHUNK=64 LLAMA_QSA_PAD=1 LLAMA_MMVQ_MMID_MAX=31 LLAMA_MOE_CACHE=120 LLAMA_MOE_CACHE_MAXTOK=31 LLAMA_MOE_CACHE_INTERVAL=128 LLAMA_SCHED_PREFETCH=1 LLAMA_SCHED_WPF=1000 GGML_OP_OFFLOAD_MIN_BATCH=768 GGML_CUDA_TOP_K_SELECT=1 GGML_CUDA_GETROWS_FLAT_MAX=64 GGML_CUDA_GETROWS_Q4_0_BLK=1 GGML_GDN_LPC=16 LLAMA_QWEN4EXP_HC_FOLD=1 GGML_SCHED_SPLIT_INPUTS_CAP=1`
@@ -1250,3 +1250,36 @@ P100 で UD-IQ4_XS を ctx 262,144・q4_0 KV・ubatch 6144・`--n-cpu-moe 40` �
 `--n-cpu-moe 40` で 17.7〜20.1 t/s（ピーク 7,009 MiB）、`--n-cpu-moe 22`（expert 18 層を
 GPU、ロード直後 14,325 MiB）で 23.3〜23.8 t/s である。210k は `--n-cpu-moe 40` でしか
 測っておらず、10.3〜11.4 t/s だった。
+
+## チャットパーサ
+
+### 50 · `qwen3-coder-empty-string-arg` — `parser`
+
+性能パッチではなく、上流にもまだ入っていない。未マージの ggml-org/llama.cpp#33772 の
+うちパーサの部分である。qwen3-coder のツール呼び出しパーサは、文字列の引数を
+`<parameter=name>\n…\n</parameter>` の形で待つ。空の値を
+`<parameter=name>\n</parameter>` と書くモデルでは、その引数自身の閉じ列が無くなり、
+パーサは次の閉じ列まで読み進めて、間のマークアップを引数の値にしてしまう
+（ggml-org/llama.cpp#33752）。編集ツールではこれが置換後の文字列になるので、呼び出しは
+成功し、`</parameter>\n</function>\n</tool_call>…` がファイルに書かれる。このパッチは、
+開きタグの直後の改行をタグの一部ではなく省略可能な前置きとして扱い、この形を空文字として
+解析する。
+
+Qwen4-35B-A3B は、thinking の有無にかかわらず、空の値をこの形で書くことがある。49 で
+使ったツール呼び出し 7 場面では、パッチ前は空文字または改行 1 つへの置換が、4 セッションで
+後続のマークアップを値として取り込んだ。パッチ後は、140 場面（thinking 有り・無し、
+ストリーミング有り・無し、サーバー既定のそれぞれを 4 シードずつ）で 365 回の呼び出しに、
+マークアップを引数へ取り込んだものも解析に失敗したものも無く、置換の 2 場面で出た編集 37 回の
+うち 36 回は空文字を運び、残る 1 回はモデルが代わりに選んだ 2 行分の置換だった。49 の項に書いた `</parameter>` の行で切れる
+制約は別のもので、パッチ後も起きる。
+
+代償は次のとおりで、このパーサを使う全モデルに及ぶ。
+
+- `<parameter=name>\n</parameter>` は空文字として読まれるので、改行 1 つをこの形で書く
+  モデルでは改行が失われる。改行 1 つの正規の書き方
+  `<parameter=name>\n\n\n</parameter>` は、これまでどおり `"\n"` になる。
+- 1 行目が `</parameter>` の値は空文字として読まれる。パッチ前は解析できていた。
+- 開きタグ直後の改行を文法が強制しなくなる。文字列と他の型の両方を取る引数で、モデルが
+  この改行を省くと、数値・null・オブジェクトが文字列として返る。
+
+#33772 のテストは含めていない。土台が上流の修正を持った時点で消える。

@@ -1,8 +1,9 @@
 # llama-cpp-p100-patches
 
 39 performance patches for [llama.cpp](https://github.com/ggml-org/llama.cpp),
-developed and measured on a **Tesla P100 (GP100, sm_60)**, and one backport
-(49) that lets the current base load a newer model.
+developed and measured on a **Tesla P100 (GP100, sm_60)**, and two that are not
+about speed: a backport (49) that lets the current base load a newer model, and
+a parser fix (50) upstream has not merged yet.
 
 日本語版: [README.ja.md](README.ja.md)
 
@@ -37,7 +38,7 @@ Every row in the table below carries a scope tag, and
 
 Every patch has a measurement behind it, and the measurements — including the
 alternatives that were tried and rejected — are in the comments the patches add
-to the source, except for 32–47, whose measurements are in
+to the source, except for 32–47, 49 and 50, whose measurements are in
 [docs/patches.md](docs/patches.md) instead.
 
 ## What the set is worth
@@ -171,7 +172,7 @@ time and do not compose.
 
 ## Status
 
-- All 40 patches are generated against llama.cpp **`v1.1.0`**, where they
+- All 41 patches are generated against llama.cpp **`v1.1.0`**, where they
   apply at **zero fuzz and zero offset** (`nix flake check` verifies both, and
   that the file list matches the ordered list in `nix/patches.nix`). The
   `v0.5.0` rebase deleted 43 `fuse-hc-combine`, which upstream's own
@@ -296,6 +297,7 @@ each was measured against the stack as it stood at the time.
 | 46 | `qwen4exp-moe-expert-cache` | model | decode 51.0 ms/token at 40k on 60 slots (55.2 on 48), **off by default** (`LLAMA_MOE_CACHE=<slots>`) |
 | 47 | `sched-split-inputs-cap` | host | compute buffer at ctx 262,144 / ubatch 6144 3,402 → 1,976 MiB, **off by default** (`GGML_SCHED_SPLIT_INPUTS_CAP=1`) |
 | 49 | `qwen4-35b-a3b-backport` | model | not a performance patch: loads Qwen4-35B-A3B on `v1.1.0` by backporting upstream #33626 (vocabulary, parser and the server's `reasoning_effort="off"`, the last two of which reach other models too); dropped at the rebase onto `v1.1.1` or later |
+| 50 | `qwen3-coder-empty-string-arg` | parser | not a performance patch: a tool argument written as a single newline no longer takes the markup after it as its value (upstream #33772, not merged yet); a value whose first line is `</parameter>` now parses as empty; dropped once upstream carries the fix |
 
 Patches 19 and 20 are off by default. Their per-patch figures above were
 measured individually on a dense model; enabling both together is worth
