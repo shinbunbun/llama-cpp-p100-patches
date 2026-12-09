@@ -1,0 +1,182 @@
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index dfb4b2fdc..363eb02ab 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -340,6 +340,9 @@ struct llama_memory_hybrid_idx::kpool_layout {
+ 
+         // Where the pool scan stopped, so an append resumes instead of starting over.
+         size_t j_next = 0;
++
++        // Leading pools whose pooled key sits in stream cell kpool*p + kpool - 1, see kpool_reps_strided
++        size_t n_strided = 0;
+     };
+ 
+     std::array<seq, LLAMA_MAX_SEQ> seqs;
+@@ -426,6 +429,7 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
+                     sq.pools.pop_back();
+                 }
+                 sq.j_next = sq.pools.empty() ? 0 : sq.pools.back() + kpool;
++                sq.n_strided = std::min(sq.n_strided, sq.pools.size());
+             }
+             auto it = stale == POS_CLEAN ? sp.upper_bound(sq.cells.back()) : sp.lower_bound(std::make_pair(stale, uint32_t(0)));
+             for (; it != sp.end(); ++it) {
+@@ -439,6 +443,7 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
+             sq.cells.assign(sp.begin(), sp.end());
+             sq.pools.clear();
+             sq.j_next  = 0;
++            sq.n_strided = 0;
+             sq.pos_min = sp.empty() ? 0 : sp.begin()->first;
+         }
+ 
+@@ -473,6 +478,11 @@ const llama_memory_hybrid_idx::kpool_layout & llama_memory_hybrid_idx::kpool_lay
+         }
+         sq.j_next = j;
+ 
++        while (sq.n_strided < sq.pools.size() &&
++               sq.cells[sq.pools[sq.n_strided] + kpool - 1].second == kpool*sq.n_strided + kpool - 1) {
++            sq.n_strided++;
++        }
++
+         lay.n_pool_real += (uint32_t) sq.pools.size();
+     }
+ 
+@@ -584,7 +594,7 @@ uint32_t llama_memory_hybrid_idx_context::get_n_stream() const {
+     return ns_ubatch[i_cur];
+ }
+ 
+-llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd) : ctx(ctx) {
++llama_memory_hybrid_idx_context::kpool_access::kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd) : ctx(ctx), storage(k) {
+     // rows are the per-token part (glm5-next: key | gate, qwen4exp: key), then the pooled key
+     const int64_t n_tok = k->ne[0] - n_embd;
+     GGML_ASSERT(n_tok > 0 && n_tok % n_embd == 0);
+@@ -609,6 +619,15 @@ ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::gather_pooled(ggml_
+     return ggml_get_rows(ctx, pooled, idxs);
+ }
+ 
++bool llama_memory_hybrid_idx_context::kpool_access::on_device() const {
++    return storage->buffer != nullptr && !ggml_backend_buffer_is_host(storage->buffer);
++}
++
++ggml_tensor * llama_memory_hybrid_idx_context::kpool_access::pooled_strided(int64_t kpool, int64_t n_pool) const {
++    // [n_embd, 1, n_pool]: pool p reads the pooled half of cell kpool*p + kpool - 1
++    return ggml_view_3d(ctx, pooled, pooled->ne[0], 1, n_pool, pooled->nb[1], kpool*pooled->nb[1], (kpool - 1)*pooled->nb[1]);
++}
++
+ llama_memory_hybrid_idx_context::kpool_access llama_memory_hybrid_idx_context::get_kpool_access(
+         ggml_context * ctx, int32_t il, int64_t n_embd) const {
+     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
+@@ -743,6 +762,22 @@ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
+     return kpool_pad(kpool_cur().n_pool_ub);
+ }
+ 
++bool llama_memory_hybrid_idx_context::kpool_reps_strided(const llama_ubatch & ubatch) const {
++    if (!kpool_track() || mem == nullptr || mem->get_mem_idx() == nullptr || i_kpool != i_cur || !kpool_st) {
++        return false;
++    }
++    if (get_n_stream() != 1 || mem->get_mem_idx()->get_n_stream() != 1 || ubatch.n_seqs_unq != 1) {
++        return false;
++    }
++    const auto & sq = mem->kpool_layout_get().seqs[ubatch.seq_id_unq[0]];
++    if (sq.strm != 0 || sq.n_strided != sq.pools.size() || kpool_cur().n_pool_ub != sq.pools.size()) {
++        return false;
++    }
++    // the padded pools are read too, masked out, so the last padded row must exist
++    const uint64_t kpool = mem->get_kpool();
++    return (uint64_t) get_n_kpool()*kpool <= mem->get_mem_idx()->get_size();
++}
++
+ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
+     return kpool_cur().n_new_g;
+ }
+diff --git a/src/llama-memory-hybrid-idx.h b/src/llama-memory-hybrid-idx.h
+index b73005c32..0e84bd7b8 100644
+--- a/src/llama-memory-hybrid-idx.h
++++ b/src/llama-memory-hybrid-idx.h
+@@ -139,6 +139,9 @@ public:
+         ggml_tensor * gather_key_gate(ggml_tensor * idxs) const;
+         ggml_tensor * scatter_pooled(ggml_tensor * values, ggml_tensor * idxs) const;
+         ggml_tensor * gather_pooled(ggml_tensor * idxs) const;
++        // the pooled keys in place, when kpool_reps_strided holds
++        ggml_tensor * pooled_strided(int64_t kpool, int64_t n_pool) const;
++        bool on_device() const;
+ 
+     private:
+         friend class llama_memory_hybrid_idx_context;
+@@ -146,6 +149,7 @@ public:
+         kpool_access(ggml_context * ctx, ggml_tensor * k, int64_t n_embd);
+ 
+         ggml_context * ctx;
++        ggml_tensor  * storage;
+         ggml_tensor  * key_gate;
+         ggml_tensor  * pooled;
+     };
+@@ -194,6 +198,9 @@ public:
+     uint32_t get_n_kpool    () const; // Padded pool count, where the last pool is always unused.
+     uint32_t get_n_kpool_new() const; // Pools to re-pool this ubatch, padded to a stable bound, never below 1.
+     kpool_access get_kpool_access(ggml_context * ctx, int32_t il, int64_t n_embd) const;
++    // One unified stream, one sequence in the ubatch, and pool p of it pooled into cell kpool*p + kpool - 1 for
++    // every pool, the padded ones within the cache: pool_cells then holds kpool*p + kpool - 1 for the real pools
++    bool kpool_reps_strided(const llama_ubatch & ubatch) const;
+     // sel_mask (F32 [n_sel, 1, 1, n_tokens], can be null): 0 for the live selection slots, -inf for the dead ones
+     // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
+     // pad_real: padding and absent cells address a written cell of the stream instead of the n_kv sentinel row,
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 45b2bafaa..7a94dc671 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1123,6 +1123,13 @@ static bool qwen4exp_qsa_pad() {
+     return v;
+ }
+ 
++// [LLAMA_QSA_POOL_VIEW=1] score the pooled keys where they sit in the idx cache when the pools are laid out
++// with a fixed stride, see llama_memory_hybrid_idx_context::kpool_reps_strided
++static bool qwen4exp_qsa_pool_view() {
++    static const bool v = qwen4exp_env("LLAMA_QSA_POOL_VIEW", 0) != 0;
++    return v;
++}
++
+ static int64_t qwen4exp_qsa_chunk() {
+     static const int64_t v = std::max<int64_t>(1, qwen4exp_env("LLAMA_QSA_CHUNK", 32));
+     return v;
+@@ -1175,6 +1182,7 @@ public:
+         res &= n_new             == mctx->get_n_kpool_new();
+         // the sparse path gathers from the K/V of one stream
+         res &= !sparse || mctx->get_n_stream() == 1;
++        res &= pool_view == (qwen4exp_qsa_pool_view() && mctx->kpool_reps_strided(params.ubatch));
+ 
+         return res;
+     }
+@@ -1199,6 +1207,8 @@ public:
+     uint32_t n_kv  = 0;
+     // sentinels are the n_kv dump row for the dense mask, a real cell masked by sel_mask when sparse
+     bool     sparse = false;
++    // the pooled keys are read in place instead of gathered by pool_cells
++    bool     pool_view = false;
+ };
+ 
+ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
+@@ -1233,6 +1243,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+ 
+     inp->sparse = qwen4exp_qsa_sparse_enabled() && cparams.flash_attn && mctx_hyb->get_n_stream() == 1 &&
+         (int64_t) inp->n_kv >= 2*(int64_t) inp->n_sel;
++    inp->pool_view = qwen4exp_qsa_pool_view() && mctx_hyb->kpool_reps_strided(ubatch);
+ 
+     if (inp->sparse) {
+         // kpool - 1 wide, the mask has no pool slots and set_input_kpool fills only the tail's 0/-inf
+@@ -1311,8 +1322,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_index(
+     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
+     // the older pools come from the rows earlier ubatches wrote
+     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
+-    ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+-    pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
++    ggml_tensor * pooled = nullptr;
++    if (inp_kpool->pool_view && kpool_cache.on_device()) {
++        // pool_cells holds kpool*p + kpool - 1 for every real pool, the padded ones read rows the mask drops
++        pooled = kpool_cache.pooled_strided(kpool, n_pool);
++    } else {
++        pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
++        pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
++    }
+     cb(pooled, "indexer_k", il);
+ 
+     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);

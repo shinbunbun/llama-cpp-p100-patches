@@ -1,0 +1,37 @@
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 87114d396..46d645e12 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -628,9 +628,22 @@ static int64_t moe_cache_max_tok() {
+     return v;
+ }
+ 
++// [LLAMA_MOE_CACHE_BATCH_MAX=<n>] wider ubatches also take the cache: past the MMVQ ceiling the device
++// branch runs on MMQ, which keeps the duplicate ids of the shared zero slot apart since v1.1.0
++static int64_t moe_cache_batch_max() {
++    static const int64_t v = [] {
++        const char * e = getenv("LLAMA_MOE_CACHE_BATCH_MAX");
++        const char * o = getenv("GGML_OP_OFFLOAD_MIN_BATCH");
++        const int64_t x   = e ? atoll(e) : 0;
++        const int64_t off = o ? atoll(o) : 32;
++        return std::max<int64_t>(moe_cache_max_tok(), std::min(x, off - 1));
++    }();
++    return v;
++}
++
+ // random routing swaps the ids after the router, which build_moe_cached does not reproduce
+ static bool moe_cache_active(int64_t n_tokens, const llama_cparams & cparams) {
+-    return n_tokens <= moe_cache_max_tok() && !cparams.moe_random_routing;
++    return n_tokens <= moe_cache_batch_max() && !cparams.moe_random_routing;
+ }
+ 
+ llama_model_qwen4exp::moe_cache * llama_model_qwen4exp::moe_cache_get() const {
+@@ -773,7 +786,7 @@ public:
+ 
+         mc->hist_pending = active;
+         // a prefill replaces the context, so let the window re-form quickly afterwards
+-        if (!active && ubatch != nullptr && ubatch->n_tokens > moe_cache_max_tok()) {
++        if (!active && ubatch != nullptr && ubatch->n_tokens > moe_cache_batch_max()) {
+             mc->warm_left = mc->warm;
+         }
+     }

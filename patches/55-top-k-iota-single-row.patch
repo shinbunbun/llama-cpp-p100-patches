@@ -1,0 +1,49 @@
+diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
+index 7128153cf..37b0d0e68 100644
+--- a/ggml/src/ggml-cuda/top-k.cu
++++ b/ggml/src/ggml-cuda/top-k.cu
+@@ -805,6 +805,14 @@ static bool top_k_partial_cuda(ggml_cuda_pool & pool, const float * src, int * d
+ 
+ #endif // !defined(GGML_USE_HIP)
+ 
++static __global__ void top_k_iota_kernel(int * __restrict__ dst, const int ncols, const int64_t nrows) {
++    const int64_t idx   = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
++    const int64_t total = nrows * ncols;
++    if (idx < total) {
++        dst[idx] = (int) (idx % ncols);
++    }
++}
++
+ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const ggml_tensor * src0   = dst->src[0];
+     const float *       src0_d = (const float *) src0->data;
+@@ -821,6 +829,16 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     const int64_t    k     = dst->ne[0];
+     ggml_cuda_pool & pool  = ctx.pool();
+ 
++    // GGML_OP_TOP_K output order is unspecified, so k == ncols needs no sort
++    static const bool disable_iota = getenv("GGML_CUDA_DISABLE_TOP_K_IOTA") != nullptr && atoi(getenv("GGML_CUDA_DISABLE_TOP_K_IOTA"));
++    if (k == ncols && !disable_iota) {
++        constexpr int block_size = 256;
++        const int64_t total      = nrows * ncols;
++        const int     nblocks    = (int) ((total + block_size - 1) / block_size);
++        top_k_iota_kernel<<<nblocks, block_size, 0, stream>>>(dst_d, (int) ncols, nrows);
++        return;
++    }
++
+ #if !defined(GGML_USE_HIP) && !defined(CUB_TOP_K_AVAILABLE)
+     // Without cub::DeviceTopK, CUDA builds otherwise fall through to upstream's sort or radix
+     // selection below.  This guard runs before all of them; HIP builds never take this path (see
+@@ -838,12 +856,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+ 
+     const int device = ggml_cuda_get_device();
+ 
+-#ifdef CUB_TOP_K_AVAILABLE
+-    // a single row always uses DeviceTopK if available
+-    const bool bitonic_short    = nrows > 1 && ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;
+-#else
+     const bool bitonic_short    = ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC;
+-#endif // CUB_TOP_K_AVAILABLE
+     const bool bitonic_few_rows = nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD &&
+                                   ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_BITONIC_FEW_ROWS &&
+                                   nrows <= ggml_cuda_info().devices[device].nsm;

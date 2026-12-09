@@ -1,0 +1,216 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 7cf22d695..dc70f9778 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -6327,6 +6327,21 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+         return 1;
+     }
+ 
++    static const bool disable_scale_silu = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSE_SCALE_SILU");
++    if (node->op == GGML_OP_SCALE && i + 1 < cgraph->n_nodes && !disable_scale_silu) {
++        ggml_tensor * silu = cgraph->nodes[i + 1];
++        if (silu->op == GGML_OP_UNARY && ggml_get_unary_op(silu) == GGML_UNARY_OP_SILU && silu->src[0] == node &&
++                node->type == GGML_TYPE_F32 && node->src[0]->type == GGML_TYPE_F32 && silu->type == GGML_TYPE_F32 &&
++                ggml_are_same_shape(node->src[0], silu) && ggml_is_contiguous_rows(node->src[0]) &&
++                ggml_is_contiguous_rows(silu) && ggml_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY })) {
++            const int out_nodes[] = { i + 1 };
++            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, 2, out_nodes, 1)) {
++                ggml_cuda_op_scale_silu(*cuda_ctx, node, silu);
++                return 1;
++            }
++        }
++    }
++
+     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST }, { GGML_UNARY_OP_SIGMOID })) {
+         ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
+         return 3;
+diff --git a/ggml/src/ggml-cuda/scale.cu b/ggml/src/ggml-cuda/scale.cu
+index d53f906c5..8f0d886b1 100644
+--- a/ggml/src/ggml-cuda/scale.cu
++++ b/ggml/src/ggml-cuda/scale.cu
+@@ -1,10 +1,12 @@
+ #include "scale.cuh"
+ #include "convert.cuh"
++#include "unary.cuh"
+ 
+ #define MAX_GRIDDIM_X 0x7FFFFFFF
+ 
+ // src and dst may be views: rows are contiguous, dims 1..3 follow the strides (in elements).
+-template <typename T>
++// apply_silu: the SILU that reads the SCALE output, on the same float (see ggml_cuda_op_scale_silu)
++template <typename T, bool apply_silu = false>
+ static __global__ void scale_f32(const T * x, T * dst, const float scale, const float bias, const uint32_t k,
+                                  const uint3 ne0, const uint3 ne1, const uint3 ne2,
+                                  const uint32_t s01, const uint32_t s02, const uint32_t s03,
+@@ -24,10 +26,14 @@ static __global__ void scale_f32(const T * x, T * dst, const float scale, const
+     const size_t i_src = d0.y + size_t(d1.y)*s01 + size_t(d2.y)*s02 + size_t(d2.x)*s03;
+     const size_t i_dst = d0.y + size_t(d1.y)*s1  + size_t(d2.y)*s2  + size_t(d2.x)*s3;
+ 
+-    dst[i_dst] = ggml_cuda_cast<T>(scale * ggml_cuda_cast<float>(x[i_src]) + bias);
++    float v = scale * ggml_cuda_cast<float>(x[i_src]) + bias;
++    if constexpr (apply_silu) {
++        v = ggml_cuda_op_silu_single(v);
++    }
++    dst[i_dst] = ggml_cuda_cast<T>(v);
+ }
+ 
+-template <typename T>
++template <typename T, bool apply_silu = false>
+ static void scale_f32_cuda(const T * x, T * dst, const float scale, const float bias, const ggml_tensor * src0, const ggml_tensor * t, cudaStream_t stream) {
+     const int64_t k  = ggml_nelements(src0);
+     const size_t  ts = sizeof(T);
+@@ -39,7 +45,7 @@ static void scale_f32_cuda(const T * x, T * dst, const float scale, const float
+ 
+     const int64_t num_blocks = (k + CUDA_SCALE_BLOCK_SIZE - 1) / CUDA_SCALE_BLOCK_SIZE;
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(MIN(MAX_GRIDDIM_X, num_blocks), CUDA_SCALE_BLOCK_SIZE, 0, stream);
+-    ggml_cuda_kernel_launch(scale_f32<T>, launch_params, x, dst, scale, bias, (uint32_t) k, ne0, ne1, ne2,
++    ggml_cuda_kernel_launch(scale_f32<T, apply_silu>, launch_params, x, dst, scale, bias, (uint32_t) k, ne0, ne1, ne2,
+         src0->nb[1]/ts, src0->nb[2]/ts, src0->nb[3]/ts,
+         t->nb[1]/ts,    t->nb[2]/ts,    t->nb[3]/ts);
+ }
+@@ -63,3 +69,18 @@ void ggml_cuda_op_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+         scale_f32_cuda((const float *) src0->data, (float *) dst->data, scale, bias, src0, dst, stream);
+     }
+ }
++
++void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, const ggml_tensor * scale_node, ggml_tensor * silu_dst) {
++    const ggml_tensor * src0 = scale_node->src[0];
++
++    GGML_ASSERT(src0->type == GGML_TYPE_F32 && scale_node->type == GGML_TYPE_F32 && silu_dst->type == GGML_TYPE_F32);
++    GGML_ASSERT(ggml_are_same_shape(src0, silu_dst));
++    GGML_ASSERT(ggml_is_contiguous_rows(src0) && ggml_is_contiguous_rows(silu_dst));
++
++    float scale;
++    float bias;
++    memcpy(&scale, (const float *) scale_node->op_params + 0, sizeof(float));
++    memcpy(&bias,  (const float *) scale_node->op_params + 1, sizeof(float));
++
++    scale_f32_cuda<float, true>((const float *) src0->data, (float *) silu_dst->data, scale, bias, src0, silu_dst, ctx.stream());
++}
+diff --git a/ggml/src/ggml-cuda/scale.cuh b/ggml/src/ggml-cuda/scale.cuh
+index 8ff75c829..036b5669f 100644
+--- a/ggml/src/ggml-cuda/scale.cuh
++++ b/ggml/src/ggml-cuda/scale.cuh
+@@ -3,3 +3,6 @@
+ #define CUDA_SCALE_BLOCK_SIZE 256
+ 
+ void ggml_cuda_op_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
++
++// SCALE -> SILU in one kernel: silu_dst = silu(scale*x + bias), the SCALE output is not written
++void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, const ggml_tensor * scale_node, ggml_tensor * silu_dst);
+diff --git a/src/models/models.h b/src/models/models.h
+index faf355f08..7020bbb53 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3121,6 +3121,7 @@ struct llama_model_qwen4exp : public llama_model_base {
+         struct hc_mix {
+             ggml_tensor * cur;     // the mixed [n_embd, T] stream
+             ggml_tensor * inject;  // [hc, T] scatter weights, null when the inject weights are null
++            float inject_scale = 1.0f; // still to be applied to inject, by build_hc_combine
+         };
+ 
+         hc_mix build_hc_mix(
+@@ -3136,7 +3137,8 @@ struct llama_model_qwen4exp : public llama_model_base {
+                     ggml_tensor * residual,
+                     ggml_tensor * block_out,
+                     ggml_tensor * inject,
+-                            int   il);
++                            int   il,
++                          float   inject_scale = 1.0f);
+ 
+         bool hc_prescaled(const ggml_tensor * w) const;
+ 
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 1e435fe77..d8cec01fb 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -448,16 +448,27 @@ llama_model_qwen4exp::graph::build_hc_mix(
+ 
+     ggml_tensor * lo = nullptr;
+     ggml_tensor * inject = nullptr;
++    float inject_scale = 1.0f;
+     if (w_down_inject) {
+         // one matmul for both: the hc_down rows, then the hc_inject rows
+         const int64_t n_lo = w_down_inject->ne[1] - hc;
+         ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
+-        // scale the combined rows before the split; both lo and inject use 1/hc
+-        if (!hc_prescaled(w_down_inject)) {
++        static const bool shared_scale = getenv("LLAMA_QWEN4EXP_HC_SHARED_SCALE") && atoi(getenv("LLAMA_QWEN4EXP_HC_SHARED_SCALE"));
++        if (hc_prescaled(w_down_inject)) {
++            lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
++            inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
++        } else if (shared_scale) {
++            // scale the combined rows before the split; both lo and inject use 1/hc
+             lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
++            lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
++            inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
++        } else {
++            // each half takes its own 1/hc next to its consumer: the lo SCALE fuses into the SILU and the inject
++            // SCALE into the hc_post chain
++            lo     = ggml_scale(ctx0, ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0), 1.0f / (float) hc);
++            inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
++            inject_scale = 1.0f / (float) hc;
+         }
+-        lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
+-        inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
+         cb(inject, "hc_inject", il);
+     } else {
+         lo = build_lora_mm(w_down, xn);
+@@ -499,17 +510,22 @@ llama_model_qwen4exp::graph::build_hc_mix(
+         cb(inject, "hc_inject", il);
+     }
+ 
+-    return { mixed, inject };
++    return { mixed, inject, inject_scale };
+ }
+ 
+ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
+         ggml_tensor * residual,
+         ggml_tensor * block_out,
+         ggml_tensor * inject,
+-        int           il) {
++        int           il,
++        float         inject_scale) {
+     const int64_t hc = hparams.dsv4_hc_mult;
+     const int64_t nt = residual->ne[2];
+ 
++    if (inject_scale != 1.0f) {
++        inject = ggml_scale(ctx0, inject, inject_scale);
++    }
++
+     // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
+     ggml_tensor * w = ggml_sigmoid(ctx0, inject);
+     w = ggml_scale(ctx0, w, 2.0f);
+@@ -927,7 +943,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+             res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
+         }
+ 
+-        res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
++        res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il, attn_mix.inject_scale);
+ 
+         hc_mix ffn_mix = build_hc_mix(res_hc,
+                 model.layers[il].hc_ffn_norm,
+@@ -941,7 +957,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+         cur = build_layer_ffn(cur, il, ffn_mix.inject);
+         cb(cur, "ffn_out", il);
+ 
+-        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
++        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il, ffn_mix.inject_scale);
+ 
+         // "l_last" is the layer output name that build_cvec and imatrix look for
+         cb(res_hc, "l_last", il);
+@@ -1037,12 +1053,12 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
+     ggml_tensor * cur    = attn_mix.cur;
+     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
+-    res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
++    res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il, attn_mix.inject_scale);
+ 
+     hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
+     cur    = ffn_mix.cur;
+     cur    = build_layer_ffn(cur, il);
+-    res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
++    res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il, ffn_mix.inject_scale);
+ 
+     // the next draft step reads this residual as its h
+     ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);

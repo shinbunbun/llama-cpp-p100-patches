@@ -1,0 +1,960 @@
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cu b/ggml/src/ggml-cuda/gated_delta_net.cu
+index 797561f09..6ccc92734 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cu
++++ b/ggml/src/ggml-cuda/gated_delta_net.cu
+@@ -22,6 +22,12 @@ struct gdn_replay_args {
+     float *         st[4];
+     int64_t         st2[4]; // token stride in floats
+     int64_t         st3[4]; // seq stride in floats
++
++    // prologue: see ggml_cuda_gated_delta_net_prologue
++    float           eps;
++    float           qk_scale;
++    const float *   dt;
++    const float *   a;
+ };
+ 
+ // inputs folded into the kernel (see ggml_cuda_try_fuse)
+@@ -38,7 +44,17 @@ struct gdn_fuse_args {
+     float *         s_gather_dst;
+ };
+ 
+-template <int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp>
++// the scale of rms_norm_f32<float, 32, 1, true> for a row of 128 values, with the same order of the sums
++static __device__ __forceinline__ float gdn_rms_norm_scale(const float * row, const int lane, const float eps) {
++    const float4 x = ((const float4 *) row)[lane];
++    float tmp = 0.0f;
++    tmp += x.x*x.x + x.y*x.y + x.z*x.z + x.w*x.w;
++    tmp = warp_reduce_sum(tmp);
++    return rsqrtf(tmp / 128 + eps);
++}
++
++// prologue: q and k are the raw rows, beta the logits and g the alpha of the gate (see ggml_cuda_gated_delta_net_prologue)
++template <int S_v, bool KDA, bool keep_rs_t, bool replay = false, int cols_per_warp = gdn_cols_per_warp, bool prologue = false>
+ __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
+ gated_delta_net_cuda(const float * q,
+                                      const float * k,
+@@ -67,6 +83,12 @@ gated_delta_net_cuda(const float * q,
+                                      int           K,
+                                      const gdn_replay_args rep,
+                                      const gdn_fuse_args fuse) {
++    static_assert(!prologue || (!KDA && !keep_rs_t && S_v == 128), "the prologue is for S_v 128 without KDA");
++    if constexpr (prologue && ggml_cuda_get_physical_warp_size() != 32) {
++        // the prologue norms a row of 128 values per warp of 32 lanes, the host only launches it on such devices
++        NO_DEVICE_CODE;
++        return;
++    }
+     const uint32_t h_idx    = blockIdx.x;
+     const uint32_t sequence = blockIdx.y;
+ 
+@@ -199,6 +221,29 @@ gated_delta_net_cuda(const float * q,
+             q_reg[r] = q_t[i];
+         }
+ 
++        [[maybe_unused]] float g_log = 0.0f;
++        if constexpr (!KDA) {
++            g_log = *g_t;
++        }
++
++        if constexpr (prologue) {
++            // each step rounds as the op it stands for
++            const float scale_k = gdn_rms_norm_scale(k_t, lane, rep.eps);
++            const float scale_q = gdn_rms_norm_scale(q_t, lane, rep.eps);
++#pragma unroll
++            for (int r = 0; r < rows_per_lane; r++) {
++                k_reg[r]  = scale_k * k_reg[r];
++                k_reg[r] *= rep.qk_scale;
++                q_reg[r]  = scale_q * q_reg[r];
++                q_reg[r] *= rep.qk_scale;
++            }
++
++            beta_val = 1.0f / (1.0f + expf(-beta_val));
++
++            const float alpha = g_log + rep.dt[h_idx];
++            g_log = ((alpha > 20.0f) ? alpha : log1pf(expf(alpha))) * rep.a[h_idx];
++        }
++
+         if constexpr (replay && !KDA) {
+             if (rep.st[0] != nullptr) {
+                 // keep the inputs of this token pending: one CTA per k head writes k, each column its v
+@@ -214,14 +259,14 @@ gated_delta_net_cuda(const float * q,
+                     rep.st[1][sequence * rep.st3[1] + t * rep.st2[1] + h_idx * S_v + col] = v_t[col];
+                 }
+                 if (first && lane_in_col == 0) {
+-                    rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = *g_t;
++                    rep.st[2][sequence * rep.st3[2] + t * rep.st2[2] + h_idx] = g_log;
+                     rep.st[3][sequence * rep.st3[3] + t * rep.st2[3] + h_idx] = beta_val;
+                 }
+             }
+         }
+ 
+         if constexpr (!KDA) {
+-            const float g_val = expf(*g_t);
++            const float g_val = expf(g_log);
+ 
+             // kv[col] = (S^T @ k)[col] = sum_i S[i][col] * k[i]
+             float kv_shard = 0.0f;
+@@ -324,7 +369,7 @@ static void launch_gated_delta_net(
+         int64_t sb1,   int64_t sb2, int64_t sb3,
+         int64_t neqk1, int64_t rq3,
+         float scale, int64_t state_slot_stride, int K, const gdn_replay_args & rep, const gdn_fuse_args & fuse,
+-        cudaStream_t stream) {
++        cudaStream_t stream, bool prologue = false) {
+     //TODO: Add chunked kernel for even faster pre-fill
+     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
+     // four columns per warp (see the kernel); shrink the CTA when the wider CTA would leave
+@@ -349,6 +394,25 @@ static void launch_gated_delta_net(
+     const uint3 rq3_magic   = init_fastdiv_values(rq3);
+ 
+     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(grid_dims, block_dims, 0, stream);
++    // devices with warps of 64 lanes have no prologue variant (see ggml_cuda_gated_delta_net_prologue_supported)
++    if constexpr (!KDA && !keep_rs_t) {
++        if (prologue) {
++            GGML_ASSERT(S_v == 128 && warp_size == 32);
++            if (lpc16) {
++                ggml_cuda_kernel_launch(gated_delta_net_cuda<128, false, false, replay, 2, true>, launch_params,
++                    q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
++                    n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
++                    sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, fuse);
++                return;
++            }
++            ggml_cuda_kernel_launch(gated_delta_net_cuda<128, false, false, replay, gdn_cols_per_warp, true>, launch_params,
++                q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d, H,
++                n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
++                sb1, sb2, sb3, neqk1_magic, rq3_magic, scale, state_slot_stride, K, rep, fuse);
++            return;
++        }
++    }
++    GGML_ASSERT(!prologue);
+     switch (S_v) {
+         case 16:
+             ggml_cuda_kernel_launch(gated_delta_net_cuda<16, KDA, keep_rs_t, replay>, launch_params,
+@@ -426,9 +490,24 @@ static ggml_cuda_gdn_mma_args ggml_cuda_gdn_mma_args_from_tensor(const ggml_tens
+     };
+ }
+ 
++bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache) {
++    const ggml_tensor * v = dst->src[2];
++    if (v->ne[0] != 128 || dst->src[3]->ne[0] != 1 || ggml_get_op_params_i32(dst, 0) > 1 || ggml_cuda_info().devices[device].warp_size != 32) {
++        return false;
++    }
++    if (dst->src[6] != nullptr) {
++        // replay: with the stores the kernel runs all the tokens of the ubatch
++        return cache.in_dst[0] != nullptr;
++    }
++    ggml_cuda_gdn_mma_args args = ggml_cuda_gdn_mma_args_from_tensor(dst);
++    args.state_out = cache.data;
++    return !ggml_cuda_gdn_mma_supported(device, args);
++}
++
+ static void ggml_cuda_op_gated_delta_net_impl(
+         ggml_backend_cuda_context & ctx, ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache * cache,
+-        bool fuse_beta_sigmoid = false, const ggml_cuda_gated_delta_net_fused_gather * gather = nullptr) {
++        bool fuse_beta_sigmoid = false, const ggml_cuda_gated_delta_net_fused_gather * gather = nullptr,
++        const ggml_cuda_gated_delta_net_prologue * pro = nullptr) {
+     ggml_tensor * src_q     = dst->src[0];
+     ggml_tensor * src_k     = dst->src[1];
+     ggml_tensor * src_v     = dst->src[2];
+@@ -458,11 +537,12 @@ static void ggml_cuda_op_gated_delta_net_impl(
+     GGML_ASSERT(nek3 == neq3);
+     const int64_t rq3 = nev3 / neq3;
+ 
+-    const float * q_d = (const float *) src_q->data;
+-    const float * k_d = (const float *) src_k->data;
++    // with a prologue the kernel reads what the q, k, g and beta nodes read
++    const float * q_d = pro ? pro->q     : (const float *) src_q->data;
++    const float * k_d = pro ? pro->k     : (const float *) src_k->data;
+     const float * v_d = (const float *) src_v->data;
+-    const float * g_d = (const float *) src_g->data;
+-    const float * b_d = (const float *) src_beta->data;
++    const float * g_d = pro ? pro->alpha : (const float *) src_g->data;
++    const float * b_d = pro ? pro->beta  : (const float *) src_beta->data;
+ 
+     const float * s_d   = (const float *) src_state->data;
+     float *       dst_d = (float *) dst->data;
+@@ -477,15 +557,15 @@ static void ggml_cuda_op_gated_delta_net_impl(
+     GGML_ASSERT(ggml_is_contiguous(src_state));
+ 
+     // strides in floats (beta strides used for both g and beta offset computation)
+-    const int64_t sq1 = nbq1 / sizeof(float);
+-    const int64_t sq2 = nbq2 / sizeof(float);
+-    const int64_t sq3 = nbq3 / sizeof(float);
++    const int64_t sq1 = pro ? pro->sq1 : nbq1 / sizeof(float);
++    const int64_t sq2 = pro ? pro->sq2 : nbq2 / sizeof(float);
++    const int64_t sq3 = pro ? pro->sq3 : nbq3 / sizeof(float);
+     const int64_t sv1 = nbv1 / sizeof(float);
+     const int64_t sv2 = nbv2 / sizeof(float);
+     const int64_t sv3 = nbv3 / sizeof(float);
+-    const int64_t sb1 = nbb1 / sizeof(float);
+-    const int64_t sb2 = nbb2 / sizeof(float);
+-    const int64_t sb3 = nbb3 / sizeof(float);
++    const int64_t sb1 = pro ? pro->sb1 : nbb1 / sizeof(float);
++    const int64_t sb2 = pro ? pro->sb2 : nbb2 / sizeof(float);
++    const int64_t sb3 = pro ? pro->sb3 : nbb3 / sizeof(float);
+ 
+     const float scale = 1.0f / sqrtf((float) S_v);
+ 
+@@ -564,6 +644,25 @@ static void ggml_cuda_op_gated_delta_net_impl(
+         sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, REP, fuse, stream)
+ #define GDN_LAUNCH(KDA, KEEP, REPLAY) GDN_LAUNCH_N(KDA, KEEP, REPLAY, n_tokens, rep)
+ 
++    if (pro) {
++        GGML_ASSERT(cache && ggml_cuda_gated_delta_net_prologue_supported(ctx.device, dst, *cache));
++        GGML_ASSERT(fuse.beta_pre == nullptr && (fuse.s_rows == nullptr || !src_pend));
++        rep.eps      = pro->eps;
++        rep.qk_scale = pro->qk_scale;
++        rep.dt       = pro->dt;
++        rep.a        = pro->a;
++        if (src_pend) {
++            launch_gated_delta_net<false, false, true>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
++                S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
++                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, rep, fuse, stream, /*prologue =*/ true);
++        } else {
++            launch_gated_delta_net<false, false, false>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_d,
++                S_v, H, n_tokens, n_seqs, sq1, sq2, sq3, sv1, sv2, sv3,
++                sb1, sb2, sb3, neqk1, rq3, scale, state_slot_stride, K, rep, fuse, stream, /*prologue =*/ true);
++        }
++        return;
++    }
++
+     // the chunked kernels read beta and state straight from the tensors, so they cannot take folded inputs;
+     // ggml_cuda_gated_delta_net_can_fuse_inputs keeps the two apart
+     GGML_ASSERT(!fused_in || !src_pend);
+@@ -637,3 +736,9 @@ void ggml_cuda_op_gated_delta_net_fused(ggml_backend_cuda_context & ctx, ggml_te
+                                         const ggml_cuda_gated_delta_net_fused_gather * gather) {
+     ggml_cuda_op_gated_delta_net_impl(ctx, dst, cache, fuse_beta_sigmoid, gather);
+ }
++
++void ggml_cuda_op_gated_delta_net_prologue(
++        ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_cuda_gated_delta_net_fused_cache cache,
++        ggml_cuda_gated_delta_net_prologue pro) {
++    ggml_cuda_op_gated_delta_net_impl(ctx, dst, &cache, /*fuse_beta_sigmoid =*/ false, /*gather =*/ nullptr, &pro);
++}
+diff --git a/ggml/src/ggml-cuda/gated_delta_net.cuh b/ggml/src/ggml-cuda/gated_delta_net.cuh
+index a310a8760..4f9a34203 100644
+--- a/ggml/src/ggml-cuda/gated_delta_net.cuh
++++ b/ggml/src/ggml-cuda/gated_delta_net.cuh
+@@ -39,3 +39,26 @@ void ggml_cuda_op_gated_delta_net_fused(ggml_backend_cuda_context & ctx, ggml_te
+ // same op, but writes the snapshot(s) into the cache instead of dst (see ggml_cuda_try_gdn_cache_fusion)
+ void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
+                                               ggml_cuda_gated_delta_net_fused_cache cache);
++
++// the inputs that the kernel computes itself: q and k as rms_norm + scale of the raw rows, beta as the sigmoid of
++// the logits, the gate as softplus(alpha + dt)*a. alpha has the strides of beta
++struct ggml_cuda_gated_delta_net_prologue {
++    const float * q;
++    const float * k;
++    int64_t       sq1, sq2, sq3; // head, token and seq strides of q and k in elements
++    float         eps;           // of the rms_norm
++    float         qk_scale;      // of the scale after it
++    const float * beta;
++    int64_t       sb1, sb2, sb3;
++    const float * alpha;
++    const float * dt;            // [H]
++    const float * a;             // [H]
++};
++
++// whether dst with these fused stores runs the kernel that takes the tokens one by one, the only one with a prologue
++bool ggml_cuda_gated_delta_net_prologue_supported(int device, const ggml_tensor * dst, const ggml_cuda_gated_delta_net_fused_cache & cache);
++
++// the gdn with the fused stores and the prologue (see ggml_cuda_try_fuse_gdn_prologue)
++void ggml_cuda_op_gated_delta_net_prologue(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
++                                           ggml_cuda_gated_delta_net_fused_cache cache,
++                                           ggml_cuda_gated_delta_net_prologue pro);
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 3e676cde7..7cf22d695 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4755,6 +4755,525 @@ static bool ggml_cuda_take_deferred_gather(ggml_backend_cuda_context * cuda_ctx,
+     return true;
+ }
+ 
++static bool ggml_cuda_disable_fuse_ssm_conv_state() {
++    static const bool v = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSE_SSM_CONV_STATE");
++    return v;
++}
++
++static bool ggml_cuda_disable_fuse_gdn_prologue() {
++    static const bool v = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSE_GDN_PROLOGUE");
++    return v;
++}
++
++// conv history of a recurrent layer (build_conv_state_replay):
++// GET_ROWS(hist, cols) -> CONCAT(win, x) -> the store (VIEW, RESHAPE, VIEW, CPY) -> TRANSPOSE -> CONT -> SSM_CONV -> SILU
++static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    static constexpr ggml_op ops[] = {
++        GGML_OP_GET_ROWS, GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_CPY,
++        GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_SSM_CONV, GGML_OP_UNARY,
++    };
++    constexpr int n = sizeof(ops)/sizeof(ops[0]);
++
++    if (i + n > cgraph->n_nodes) {
++        return 0;
++    }
++    for (int k = 0; k < n; ++k) {
++        if (cgraph->nodes[i + k]->op != ops[k]) {
++            return 0;
++        }
++    }
++
++    ggml_tensor ** nd = cgraph->nodes + i;
++
++    const ggml_tensor * win   = nd[0];
++    const ggml_tensor * cat   = nd[1];
++    const ggml_tensor * tail  = nd[2];
++    const ggml_tensor * store = nd[4];
++    const ggml_tensor * conv  = nd[8];
++    ggml_tensor *       silu  = nd[9];
++
++    const ggml_tensor * hist = win->src[0];
++    const ggml_tensor * cols = win->src[1];
++    const ggml_tensor * x    = cat->src[1];
++    const ggml_tensor * w    = conv->src[1];
++
++    if (cat->src[0] != win || ggml_get_op_params_i32(cat, 0) != 1 || tail->src[0] != cat || tail->view_src != cat ||
++        nd[5]->src[0] != tail || nd[5]->src[1] != store || nd[6]->src[0] != cat || nd[7]->src[0] != nd[6] ||
++        conv->src[0] != nd[7] || silu->src[0] != conv || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
++        return 0;
++    }
++
++    const int64_t C      = cat->ne[0];
++    const int64_t n_conv = win->ne[1];
++    const int64_t n_t    = x->ne[1];
++    const int64_t S      = cat->ne[2];
++    const int64_t n_dst  = tail->ne[1];
++
++    for (const ggml_tensor * t : { hist, win, x, cat, tail, store, w, conv, (const ggml_tensor *) silu }) {
++        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
++            return 0;
++        }
++    }
++    // the kernel takes d_conv 4 and one thread per channel in blocks of 128
++    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || n_t > 32 || cat->ne[3] != 1 ||
++        hist->ne[0] != C || hist->ne[2] != S || cols->ne[0] != n_conv || cols->ne[1] != S || cols->nb[0] != sizeof(int32_t) ||
++        x->ne[0] != C || x->ne[2] != S || !ggml_is_contiguous(cat) || !ggml_is_contiguous(silu) ||
++        silu->ne[0] != C || silu->ne[1] != n_t || silu->ne[2] != S) {
++        return 0;
++    }
++    // the store keeps the last n_dst columns
++    if (n_dst < 1 || n_dst > n_conv + n_t || tail->ne[0] != C || tail->ne[2] != S || tail->nb[1] != cat->nb[1] ||
++        tail->nb[2] != cat->nb[2] || tail->view_offs != (size_t) (n_conv + n_t - n_dst)*cat->nb[1] || !ggml_are_same_shape(tail, store)) {
++        return 0;
++    }
++
++    // the store views are views of the history outside the group
++    const int     idxs[]    = { i, i + 1, i + 2, i + 5, i + 6, i + 7, i + 8, i + 9 };
++    const ggml_op ops_ext[] = { ops[0], ops[1], ops[2], ops[5], ops[6], ops[7], ops[8], ops[9] };
++    const int     outs[]    = { i + 5, i + 9 };
++    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 8, ops_ext, outs, 2)) {
++        return 0;
++    }
++
++    // a thread reads the window of its channel before it stores, so the store may be the history itself
++    if (hist->data != store->data || hist->nb[1] != store->nb[1] || hist->nb[2] != store->nb[2]) {
++        return 0;
++    }
++    for (const ggml_tensor * src : { hist, cols, x, w }) {
++        if (ggml_cuda_tensors_overlap(silu, src) || (src != hist && ggml_cuda_tensors_overlap(store, src))) {
++            return 0;
++        }
++    }
++
++    ggml_cuda_ssm_conv_state args = {};
++    args.state    = (const float *) hist->data;
++    args.state_sc = 1;
++    args.state_sj = hist->nb[1]/sizeof(float);
++    args.state_ss = hist->nb[2]/sizeof(float);
++    args.cols     = (const int32_t *) cols->data;
++    args.cols_ss  = cols->nb[1]/sizeof(int32_t);
++    args.x        = (const float *) x->data;
++    args.x_st     = x->nb[1]/sizeof(float);
++    args.x_ss     = x->nb[2]/sizeof(float);
++    args.store    = (float *) store->data;
++    args.store_sc = 1;
++    args.store_sj = store->nb[1]/sizeof(float);
++    args.store_ss = store->nb[2]/sizeof(float);
++    args.n_dst    = n_dst;
++
++    ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
++    return n - 1;
++}
++
++// conv state of a recurrent layer without rollback (build_conv_state):
++// CONCAT(state, x^T) -> the store (VIEW, VIEW, CPY) -> SSM_CONV -> SILU
++static int ggml_cuda_try_fuse_ssm_conv_state(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    static constexpr ggml_op ops[] = {
++        GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_VIEW, GGML_OP_CPY, GGML_OP_SSM_CONV, GGML_OP_UNARY,
++    };
++    constexpr int n = sizeof(ops)/sizeof(ops[0]);
++
++    if (i + n > cgraph->n_nodes) {
++        return 0;
++    }
++    for (int k = 0; k < n; ++k) {
++        if (cgraph->nodes[i + k]->op != ops[k]) {
++            return 0;
++        }
++    }
++
++    ggml_tensor ** nd = cgraph->nodes + i;
++
++    const ggml_tensor * cat   = nd[0];
++    const ggml_tensor * tail  = nd[1];
++    const ggml_tensor * store = nd[2];
++    const ggml_tensor * conv  = nd[4];
++    ggml_tensor *       silu  = nd[5];
++
++    const ggml_tensor * state = cat->src[0];
++    const ggml_tensor * xt    = cat->src[1];
++    const ggml_tensor * w     = conv->src[1];
++
++    if (cuda_ctx->gdn_gather_node != nullptr && cuda_ctx->gdn_gather_owner == cat) {
++        return 0;
++    }
++
++    if (ggml_get_op_params_i32(cat, 0) != 0 || xt->op != GGML_OP_TRANSPOSE || tail->src[0] != cat || tail->view_src != cat ||
++        nd[3]->src[0] != tail || nd[3]->src[1] != store || conv->src[0] != cat || silu->src[0] != conv ||
++        ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
++        return 0;
++    }
++
++    const ggml_tensor * x = xt->src[0];
++
++    const int64_t n_conv = state->ne[0];
++    const int64_t C      = cat->ne[1];
++    const int64_t S      = cat->ne[2];
++    const int64_t n_t    = x->ne[1];
++
++    for (const ggml_tensor * t : { state, x, cat, tail, store, w, conv, (const ggml_tensor *) silu }) {
++        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
++            return 0;
++        }
++    }
++    // the kernel takes d_conv 4 and one thread per channel in blocks of 128
++    if (n_conv != 3 || w->ne[0] != n_conv + 1 || w->ne[1] != C || C % 128 != 0 || n_t < 1 || n_t > 32 || cat->ne[3] != 1 ||
++        state->ne[1] != C || state->ne[2] != S || x->ne[0] != C || x->ne[2] != S || !ggml_is_contiguous(cat) ||
++        !ggml_is_contiguous(silu) || silu->ne[0] != C || silu->ne[1] != n_t || silu->ne[2] != S) {
++        return 0;
++    }
++    // the store keeps the last n_conv columns of each channel, one row of the state per seq
++    if (tail->ne[0] != n_conv || tail->ne[1] != C || tail->ne[2] != S || tail->nb[1] != cat->nb[1] || tail->nb[2] != cat->nb[2] ||
++        tail->view_offs != (size_t) n_t*sizeof(float) || store->ne[0] != n_conv*C || store->ne[1] != S || store->ne[2] != 1 || store->ne[3] != 1) {
++        return 0;
++    }
++
++    // the cell is a view of the state outside the group
++    const int     idxs[]    = { i, i + 1, i + 3, i + 4, i + 5 };
++    const ggml_op ops_ext[] = { ops[0], ops[1], ops[3], ops[4], ops[5] };
++    const int     outs[]    = { i + 3, i + 5 };
++    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, 5, ops_ext, outs, 2)) {
++        return 0;
++    }
++
++    // a thread reads the window of its channel before it stores, so the store may be the state itself
++    if (state->data != store->data || state->nb[1] != n_conv*sizeof(float) || state->nb[2] != store->nb[1]) {
++        return 0;
++    }
++    for (const ggml_tensor * src : { state, x, w }) {
++        if (ggml_cuda_tensors_overlap(silu, src) || (src != state && ggml_cuda_tensors_overlap(store, src))) {
++            return 0;
++        }
++    }
++
++    ggml_cuda_ssm_conv_state args = {};
++    args.state    = (const float *) state->data;
++    args.state_sc = n_conv;
++    args.state_sj = 1;
++    args.state_ss = state->nb[2]/sizeof(float);
++    args.x        = (const float *) x->data;
++    args.x_st     = x->nb[1]/sizeof(float);
++    args.x_ss     = x->nb[2]/sizeof(float);
++    args.store    = (float *) store->data;
++    args.store_sc = n_conv;
++    args.store_sj = 1;
++    args.store_ss = store->nb[1]/sizeof(float);
++    args.n_dst    = n_conv;
++
++    ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
++    return n - 1;
++}
++
++static const ggml_tensor * ggml_cuda_view_root(const ggml_tensor * t) {
++    while (t->view_src) {
++        t = t->view_src;
++    }
++    return t;
++}
++
++// index of t in nodes [lo, hi), -1 if none
++static int ggml_cuda_node_idx(const ggml_cgraph * cgraph, const ggml_tensor * t, int lo, int hi) {
++    for (int j = std::max(lo, 0); j < std::min(hi, cgraph->n_nodes); ++j) {
++        if (cgraph->nodes[j] == t) {
++            return j;
++        }
++    }
++    return -1;
++}
++
++// move the nodes `moved` (sorted) to right before node `end`, the other nodes keep their order
++// state is what the moved nodes write in place (or null): no node in between may read or write it
++static bool ggml_cuda_gather_nodes(ggml_cgraph * cgraph, const std::vector<int> & moved, int end, const ggml_tensor * state) {
++    const int start = moved.front();
++
++    std::vector<ggml_tensor *> run, kept;
++    size_t k = 0;
++    for (int j = start; j < end; ++j) {
++        if (k < moved.size() && moved[k] == j) {
++            run.push_back(cgraph->nodes[j]);
++            ++k;
++        } else {
++            kept.push_back(cgraph->nodes[j]);
++        }
++    }
++    if (k != moved.size()) {
++        return false;
++    }
++
++    const auto is_moved = [&](const ggml_tensor * t) {
++        return t && std::find(run.begin(), run.end(), t) != run.end();
++    };
++    for (const ggml_tensor * t : kept) {
++        if (is_moved(t->view_src) || (state && ggml_cuda_view_root(t) == state)) {
++            return false;
++        }
++        for (int s = 0; s < GGML_MAX_SRC; ++s) {
++            const ggml_tensor * src = t->src[s];
++            if (src && (is_moved(src) || is_moved(src->view_src) || (state && ggml_cuda_view_root(src) == state))) {
++                return false;
++            }
++        }
++    }
++
++    std::copy(kept.begin(), kept.end(), cgraph->nodes + start);
++    std::copy(run.begin(), run.end(), cgraph->nodes + start + kept.size());
++    return true;
++}
++
++// gather the nodes of ggml_cuda_try_fuse_ssm_conv_hist or ggml_cuda_try_fuse_ssm_conv_state that end at the SILU at
++// silu_idx, and keep x until the SILU
++// no batch size checks here, graph_optimize must give the same node order for every ubatch size
++static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx, ggml_backend_graph_optimize_params * params) {
++    if (silu_idx < 5) {
++        return;
++    }
++    ggml_tensor *       silu = cgraph->nodes[silu_idx];
++    const ggml_tensor * conv = cgraph->nodes[silu_idx - 1];
++    if (silu->op != GGML_OP_UNARY || ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU || silu->src[0] != conv || conv->op != GGML_OP_SSM_CONV) {
++        return;
++    }
++
++    // with rollback the conv reads CONT(TRANSPOSE(cat)), without it the concat
++    const ggml_tensor * cat = conv->src[0];
++    int                 end = silu_idx - 1;
++    if (cat->op == GGML_OP_CONT && cat->src[0]->op == GGML_OP_TRANSPOSE && cgraph->nodes[silu_idx - 2] == cat &&
++        cgraph->nodes[silu_idx - 3] == cat->src[0]) {
++        cat = cat->src[0]->src[0];
++        end = silu_idx - 3;
++    }
++    if (cat->op != GGML_OP_CONCAT) {
++        return;
++    }
++    const bool          hist = end == silu_idx - 3;
++    const ggml_tensor * win  = cat->src[0];
++    const ggml_tensor * x    = hist ? cat->src[1] : cat->src[1]->src[0];
++    if (hist ? win->op != GGML_OP_GET_ROWS : cat->src[1]->op != GGML_OP_TRANSPOSE) {
++        return;
++    }
++
++    const int lo      = end - 128;
++    const int cat_idx = ggml_cuda_node_idx(cgraph, cat, lo, end);
++    if (cat_idx < 0) {
++        return;
++    }
++
++    // the store: CPY(VIEW(cat), VIEW(state))
++    const ggml_tensor * cpy = nullptr;
++    for (int j = cat_idx + 1; j < end && cpy == nullptr; ++j) {
++        const ggml_tensor * t = cgraph->nodes[j];
++        if (t->op == GGML_OP_CPY && t->src[0]->op == GGML_OP_VIEW && t->src[0]->src[0] == cat) {
++            cpy = t;
++        }
++    }
++    if (cpy == nullptr || cpy->src[1]->op != GGML_OP_VIEW) {
++        return;
++    }
++
++    // the nodes of the run in graph order, the view of the state has a RESHAPE in front with rollback
++    std::vector<const ggml_tensor *> run = { cat, cpy->src[0], cpy->src[1], cpy };
++    if (hist) {
++        run.insert(run.begin(), win);
++        run.insert(run.begin() + 3, cpy->src[1]->src[0]);
++    }
++    std::vector<int> moved;
++    for (const ggml_tensor * t : run) {
++        const int idx = ggml_cuda_node_idx(cgraph, t, moved.empty() ? lo : moved.back() + 1, end);
++        if (idx < 0) {
++            return;
++        }
++        moved.push_back(idx);
++    }
++
++    // the dep only matters where the fusion fires (n_t <= 32); on a prompt ubatch it would keep x alive across
++    // the concat and the conv and grow the reserved compute buffer by the size of x
++    if (ggml_cuda_gather_nodes(cgraph, moved, end, ggml_cuda_view_root(cpy->src[1])) && silu->ne[1] <= 32) {
++        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(x), silu);
++    }
++}
++
++// gated delta net with its inputs (single gate):
++// RMS_NORM -> SCALE (q), RMS_NORM -> SCALE (k), ADD(alpha, dt) -> SOFTPLUS -> MUL(a) -> RESHAPE (gate), SIGMOID (beta),
++// GATED_DELTA_NET -> the stores of ggml_cuda_try_gdn_cache_fusion
++static int ggml_cuda_try_fuse_gdn_prologue(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    static constexpr ggml_op ops[] = {
++        GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_RMS_NORM, GGML_OP_SCALE, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL,
++        GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_GATED_DELTA_NET,
++    };
++    constexpr int n = sizeof(ops)/sizeof(ops[0]);
++
++    if (i + n > cgraph->n_nodes) {
++        return 0;
++    }
++    for (int k = 0; k < n; ++k) {
++        if (cgraph->nodes[i + k]->op != ops[k]) {
++            return 0;
++        }
++    }
++
++    ggml_tensor ** nd  = cgraph->nodes + i;
++    ggml_tensor *  gdn = nd[9];
++
++    if (cuda_ctx->gdn_gather_node != nullptr && cuda_ctx->gdn_gather_owner == gdn) {
++        return 0;
++    }
++
++    if (nd[1]->src[0] != nd[0] || nd[3]->src[0] != nd[2] || nd[5]->src[0] != nd[4] || nd[6]->src[0] != nd[5] || nd[7]->src[0] != nd[6] ||
++        ggml_get_unary_op(nd[5]) != GGML_UNARY_OP_SOFTPLUS || ggml_get_unary_op(nd[8]) != GGML_UNARY_OP_SIGMOID ||
++        gdn->src[0] != nd[1] || gdn->src[1] != nd[3] || gdn->src[3] != nd[7] || gdn->src[4] != nd[8]) {
++        return 0;
++    }
++
++    const ggml_tensor * q     = nd[0]->src[0];
++    const ggml_tensor * k     = nd[2]->src[0];
++    const ggml_tensor * v     = gdn->src[2];
++    const ggml_tensor * alpha = nd[4]->src[0];
++    const ggml_tensor * dt    = nd[4]->src[1];
++    const ggml_tensor * a     = nd[6]->src[1];
++    const ggml_tensor * beta  = nd[8]->src[0];
++
++    const int64_t S_v      = v->ne[0];
++    const int64_t H        = v->ne[1];
++    const int64_t n_tokens = v->ne[2];
++    const int64_t n_seqs   = v->ne[3];
++
++    // without the chunked kernel (pre-Turing) a prompt ubatch would recompute the norms in every warp of every token
++    static const int max_tok = ggml_cuda_env_int("GGML_CUDA_GDN_PROLOGUE_MAX_TOK", 32);
++    if (n_tokens > max_tok) {
++        return 0;
++    }
++
++    for (int j = 0; j < n; ++j) {
++        if (nd[j]->type != GGML_TYPE_F32) {
++            return 0;
++        }
++    }
++    for (const ggml_tensor * t : { q, k, alpha, dt, a, beta }) {
++        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) {
++            return 0;
++        }
++    }
++
++    // the kernel norms a row of 128 values per warp, as the rms_norm kernel does for aligned rows
++    if (S_v != 128 || q->ne[0] != S_v ||
++        !ggml_are_same_shape(q, nd[1]) || !ggml_are_same_shape(k, nd[3]) || !ggml_are_same_stride(q, k) ||
++        !ggml_cuda_is_aligned(q, 16) || !ggml_cuda_is_aligned(k, 16) ||
++        (uintptr_t) nd[1]->data % 16 != 0 || (uintptr_t) nd[3]->data % 16 != 0 ||
++        ggml_get_op_params_f32(nd[0], 0) != ggml_get_op_params_f32(nd[2], 0) ||
++        ggml_get_op_params_f32(nd[1], 0) != ggml_get_op_params_f32(nd[3], 0) ||
++        ggml_get_op_params_f32(nd[1], 1) != 0.0f || ggml_get_op_params_f32(nd[3], 1) != 0.0f) {
++        return 0;
++    }
++
++    // the gate and beta are one value per head, alpha is read with the strides of beta
++    if (nd[7]->ne[0] != 1 || nd[7]->ne[1] != H || nd[7]->ne[2] != n_tokens || nd[7]->ne[3] != n_seqs || !ggml_are_same_shape(nd[7], beta) ||
++        alpha->ne[0] != H || alpha->ne[1] != n_tokens || alpha->ne[2] != n_seqs || alpha->ne[3] != 1 ||
++        !ggml_are_same_shape(alpha, nd[4]) || !ggml_are_same_shape(alpha, nd[6]) ||
++        alpha->nb[0] != beta->nb[1] || alpha->nb[1] != beta->nb[2] || alpha->nb[2] != beta->nb[3] ||
++        !ggml_is_contiguous(dt) || !ggml_is_contiguous(a) || dt->ne[0] != H || ggml_nelements(dt) != H || a->ne[0] != H || ggml_nelements(a) != H) {
++        return 0;
++    }
++
++    // only together with the stores, and only where the kernel with the prologue runs
++    ggml_cuda_gated_delta_net_fused_cache cache;
++    const int skip = ggml_cuda_try_gdn_cache_fusion(cgraph, i + n - 1, cache);
++    if (skip == 0 || !ggml_cuda_gated_delta_net_prologue_supported(cuda_ctx->device, gdn, cache)) {
++        return 0;
++    }
++
++    // the group: the nodes above, the stores and their views of the gdn output, k, the gate and beta
++    int     idxs[31];
++    ggml_op ops_ext[31];
++    int     outs[8];
++    int     n_sub = 0;
++    int     n_out = 0;
++    for (int j = 0; j < n; ++j) {
++        idxs[n_sub]      = i + j;
++        ops_ext[n_sub++] = ops[j];
++    }
++    outs[n_out++] = i + n - 1;
++    for (int j = i + n; j <= i + n - 1 + skip; ++j) {
++        const ggml_tensor * t = cgraph->nodes[j];
++        const bool is_store = t->op == GGML_OP_CPY;
++        const bool is_view  = t->op == GGML_OP_VIEW && (t->view_src == gdn || t->view_src == nd[3] || t->view_src == nd[6] || t->view_src == nd[8]);
++        if (!is_store && !is_view) {
++            continue;
++        }
++        if (n_sub == 31 || n_out == 8) {
++            return 0;
++        }
++        idxs[n_sub]      = j;
++        ops_ext[n_sub++] = t->op;
++        if (is_store) {
++            outs[n_out++] = j;
++        }
++    }
++    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n_sub, ops_ext, outs, n_out)) {
++        return 0;
++    }
++
++    for (const ggml_tensor * src : { q, k, alpha, dt, a, beta }) {
++        if (ggml_cuda_tensors_overlap(gdn, src)) {
++            return 0;
++        }
++    }
++
++    ggml_cuda_gated_delta_net_prologue pro = {};
++    pro.q        = (const float *) q->data;
++    pro.k        = (const float *) k->data;
++    pro.sq1      = q->nb[1]/sizeof(float);
++    pro.sq2      = q->nb[2]/sizeof(float);
++    pro.sq3      = q->nb[3]/sizeof(float);
++    pro.eps      = ggml_get_op_params_f32(nd[0], 0);
++    pro.qk_scale = ggml_get_op_params_f32(nd[1], 0);
++    pro.beta     = (const float *) beta->data;
++    pro.sb1      = beta->nb[1]/sizeof(float);
++    pro.sb2      = beta->nb[2]/sizeof(float);
++    pro.sb3      = beta->nb[3]/sizeof(float);
++    pro.alpha    = (const float *) alpha->data;
++    pro.dt       = (const float *) dt->data;
++    pro.a        = (const float *) a->data;
++
++    ggml_cuda_op_gated_delta_net_prologue(*cuda_ctx, gdn, cache, pro);
++    return n - 1 + skip;
++}
++
++// gather the nodes of ggml_cuda_try_fuse_gdn_prologue in front of the gdn at gdn_idx, and keep what the kernel reads
++// in their place until the gdn. no batch size checks here (see ggml_cuda_gather_ssm_conv_state)
++static void ggml_cuda_gather_gdn_prologue(ggml_cgraph * cgraph, int gdn_idx, ggml_backend_graph_optimize_params * params) {
++    ggml_tensor * gdn = cgraph->nodes[gdn_idx];
++    if (gdn->op != GGML_OP_GATED_DELTA_NET) {
++        return;
++    }
++
++    const ggml_tensor * q    = gdn->src[0];
++    const ggml_tensor * k    = gdn->src[1];
++    const ggml_tensor * gate = gdn->src[3];
++    const ggml_tensor * beta = gdn->src[4];
++    if (q->op != GGML_OP_SCALE || q->src[0]->op != GGML_OP_RMS_NORM || k->op != GGML_OP_SCALE || k->src[0]->op != GGML_OP_RMS_NORM ||
++        gate->op != GGML_OP_RESHAPE || gate->src[0]->op != GGML_OP_MUL || gate->src[0]->src[0]->op != GGML_OP_UNARY ||
++        gate->src[0]->src[0]->src[0]->op != GGML_OP_ADD || beta->op != GGML_OP_UNARY) {
++        return;
++    }
++    const ggml_tensor * mul = gate->src[0];
++    const ggml_tensor * add = mul->src[0]->src[0];
++
++    std::vector<int> moved;
++    for (const ggml_tensor * t : std::initializer_list<const ggml_tensor *>{ q->src[0], q, k->src[0], k, add, mul->src[0], mul, gate, beta }) {
++        const int idx = ggml_cuda_node_idx(cgraph, t, moved.empty() ? gdn_idx - 128 : moved.back() + 1, gdn_idx);
++        if (idx < 0) {
++            return;
++        }
++        moved.push_back(idx);
++    }
++
++    if (ggml_cuda_gather_nodes(cgraph, moved, gdn_idx, nullptr)) {
++        for (ggml_tensor * t : { q->src[0]->src[0], k->src[0]->src[0], add->src[0], beta->src[0] }) {
++            params->add_alloc_dep(params->user_data, t, gdn);
++        }
++    }
++}
++
++
+ // try and fuse nodes and return the number of nodes to skip
+ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i,
+                               bool allow_defer) {
+@@ -4765,6 +5284,24 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+ 
+     ggml_tensor * node = cgraph->nodes[i];
+ 
++    if (node->op == GGML_OP_GET_ROWS && !ggml_cuda_disable_fuse_ssm_conv_state()) {
++        if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
++            return n;
++        }
++    }
++
++    if (node->op == GGML_OP_CONCAT && !ggml_cuda_disable_fuse_ssm_conv_state()) {
++        if (int n = ggml_cuda_try_fuse_ssm_conv_state(cuda_ctx, cgraph, i)) {
++            return n;
++        }
++    }
++
++    if (node->op == GGML_OP_RMS_NORM && !ggml_cuda_disable_fuse_gdn_prologue()) {
++        if (int n = ggml_cuda_try_fuse_gdn_prologue(cuda_ctx, cgraph, i)) {
++            return n;
++        }
++    }
++
+     if (node->op == GGML_OP_MUL_MAT_ID && cuda_ctx->stream_context().concurrent_events.empty() &&
+             ggml_cuda_match_shared_expert(cgraph, i, i + 3) &&
+             ggml_cuda_should_fuse_mul_mat_vec_q(cgraph->nodes[i + 2]->src[1])) {
+@@ -6180,6 +6717,14 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+         // add alloc deps for performance positive fusions. This may increase the overall compute buffer size.
+         // TODO: consolidate fusion paths in graph_optimize and graph_compute
+         ggml_cuda_set_device(cuda_ctx->device);
++        for (int i = 0; i < cgraph->n_nodes; ++i) {
++            if (!ggml_cuda_disable_fuse_ssm_conv_state()) {
++                ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
++            }
++            if (!ggml_cuda_disable_fuse_gdn_prologue()) {
++                ggml_cuda_gather_gdn_prologue(cgraph, i, params);
++            }
++        }
+         for (int i = 0; i + 5 < cgraph->n_nodes; ++i) {
+             if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT_ID) {
+                 continue;
+diff --git a/ggml/src/ggml-cuda/ssm-conv.cu b/ggml/src/ggml-cuda/ssm-conv.cu
+index 0e77a3b22..82be6e684 100644
+--- a/ggml/src/ggml-cuda/ssm-conv.cu
++++ b/ggml/src/ggml-cuda/ssm-conv.cu
+@@ -123,6 +123,93 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0,
+     }
+ }
+ 
++// the arithmetic of ssm_conv_f32<true, ...>, column k of [window | x] is read from where it is stored
++template <size_t split_d_inner, size_t d_conv>
++static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, const float * w_ptr, const int src1_nb1,
++                                          float * dst, const int dst_nb1, const int dst_nb2, const int64_t n_t) {
++    ggml_cuda_pdl_lc();
++    const int tid  = threadIdx.x;
++    const int bidx = blockIdx.x;
++    const int bidy = blockIdx.y;
++
++    const int64_t c = (int64_t) bidy * split_d_inner + tid;
++
++    const int stride_w = src1_nb1 / sizeof(float);
++    const int stride_y = dst_nb1 / sizeof(float);
++
++    const float * w_block = w_ptr + bidy * split_d_inner * stride_w;
++    float *       y_block = (float *) ((char *) dst + bidx * dst_nb2) + bidy * split_d_inner;
++    const float * s_seq   = args.state + bidx * args.state_ss + c * args.state_sc;
++    const float * x_seq   = args.x + bidx * args.x_ss + c;
++
++    float x[d_conv] = { 0.0f };
++    float w[d_conv] = { 0.0f };
++
++    ggml_cuda_pdl_sync();
++#pragma unroll
++    for (size_t j = 0; j < d_conv; j++) {
++        w[j] = w_block[tid * stride_w + j];
++    }
++
++    // the store can write the columns of the window, read them first
++    float win[d_conv - 1];
++#pragma unroll
++    for (size_t j = 0; j < d_conv - 1; j++) {
++        const int64_t jc = args.cols ? args.cols[bidx * args.cols_ss + j] : j;
++        win[j] = s_seq[jc * args.state_sj];
++    }
++
++    const auto col = [&](const int64_t k) -> float {
++        return k < (int64_t) d_conv - 1 ? win[k] : x_seq[(k - ((int64_t) d_conv - 1)) * args.x_st];
++    };
++
++    const float b = 0.0f;
++
++    for (int64_t i = 0; i < n_t; i++) {
++        float sumf = 0.0f;
++
++        if (i == 0) {
++            for (size_t j = 0; j < d_conv; j++) {
++                x[j] = col(j);
++            }
++        } else {
++            x[(i - 1) % d_conv] = col(i + d_conv - 1);
++        }
++
++#pragma unroll
++        for (size_t j = 0; j < d_conv; j++) {
++            sumf += x[(i + j) % d_conv] * w[j];
++        }
++        sumf += b;
++        y_block[i * stride_y + tid] = ggml_cuda_op_silu_single(sumf);
++    }
++
++    float *       store = args.store + bidx * args.store_ss + c * args.store_sc;
++    const int64_t first = (int64_t) d_conv - 1 + n_t - args.n_dst;
++    for (int64_t k = 0; k < args.n_dst; k++) {
++        store[k * args.store_sj] = col(first + k);
++    }
++}
++
++void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst) {
++    const int64_t nc  = conv_w->ne[0];
++    const int64_t nr  = silu_dst->ne[0];
++    const int64_t n_t = silu_dst->ne[1];
++    const int64_t n_s = silu_dst->ne[2];
++
++    const int threads = 128;
++
++    GGML_ASSERT(nc == 4 && n_t <= 32 && nr % threads == 0);
++    GGML_ASSERT(args.n_dst >= 1 && args.n_dst <= nc - 1 + n_t);
++    GGML_ASSERT(conv_w->type == GGML_TYPE_F32 && conv_w->nb[0] == sizeof(float));
++    GGML_ASSERT(silu_dst->type == GGML_TYPE_F32 && silu_dst->nb[0] == sizeof(float));
++
++    const dim3 blocks(n_s, nr / threads, 1);
++    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
++    ggml_cuda_kernel_launch(ssm_conv_state_f32<threads, 4>, launch_params, args, (const float *) conv_w->data, (int) conv_w->nb[1],
++                            (float *) silu_dst->data, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
++}
++
+ template <bool apply_silu>
+ static void ssm_conv_f32_cuda(const float * src0, const float * src1, const float * bias, const int src0_nb0, const int src0_nb1,
+                               const int src0_nb2, const int src1_nb1, float * dst, const int dst_nb0, const int dst_nb1,
+diff --git a/ggml/src/ggml-cuda/ssm-conv.cuh b/ggml/src/ggml-cuda/ssm-conv.cuh
+index 8514ca849..171aaa887 100644
+--- a/ggml/src/ggml-cuda/ssm-conv.cuh
++++ b/ggml/src/ggml-cuda/ssm-conv.cuh
+@@ -1,3 +1,24 @@
+ #include "common.cuh"
+ 
+ void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * bias_add_node = nullptr, ggml_tensor * silu_dst = nullptr);
++
++// ssm_conv + silu on [window | x] without the concat: the d_conv - 1 window columns are read from the recurrent
++// state, x in place, and the last n_dst columns of [window | x] are stored back. strides in elements
++struct ggml_cuda_ssm_conv_state {
++    const float *   state;    // element (channel, column, seq) is at channel*state_sc + column*state_sj + seq*state_ss
++    int64_t         state_sc;
++    int64_t         state_sj;
++    int64_t         state_ss;
++    const int32_t * cols;     // [d_conv - 1] window columns per seq, null: the first d_conv - 1 columns
++    int64_t         cols_ss;
++    const float *   x;        // [channels, n_t] per seq
++    int64_t         x_st;
++    int64_t         x_ss;
++    float *         store;    // as state
++    int64_t         store_sc;
++    int64_t         store_sj;
++    int64_t         store_ss;
++    int64_t         n_dst;
++};
++
++void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst);

@@ -53,5 +53,17 @@
     ../patches/47-sched-split-inputs-cap.patch
     ../patches/49-qwen4-35b-a3b-backport.patch
     ../patches/50-qwen3-coder-empty-string-arg.patch
+    ../patches/51-fuse-hc-post-sigmoid.patch
+    ../patches/52-topk-moe-norm-bias.patch
+    ../patches/53-rs-read-in-place.patch
+    ../patches/54-fuse-gdn-conv-state-prologue.patch
+    ../patches/55-top-k-iota-single-row.patch
+    ../patches/56-top-k-warp.patch
+    ../patches/57-qwen4exp-qsa-pool-view.patch
+    ../patches/58-qwen4exp-moe-ids-no-cont.patch
+    ../patches/59-qwen4exp-hc-mix-scale-silu.patch
+    ../patches/60-qwen4exp-moe-ffn-tail.patch
+    ../patches/61-fuse-hc-post-rms-norm.patch
+    ../patches/62-qwen4exp-moe-cache-batch-max.patch
   ];
 }

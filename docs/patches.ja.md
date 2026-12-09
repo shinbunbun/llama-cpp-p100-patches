@@ -2,9 +2,9 @@
 
 English: [patches.md](patches.md)
 
-41 本のパッチ（性能パッチ 39 本、バックポートの 49、パーサ修正の 50）。以下は適用範囲ごとに章立てしてあり、適用順はファイル名の番号である。
+53 本のパッチ（性能パッチ 51 本、バックポートの 49、パーサ修正の 50）。以下は適用範囲ごとに章立てしてあるが、まとめて測った 51〜62 だけは末尾にまとめて置いた。適用順はファイル名の番号である。
 **順序には意味がある。** 複数のパッチが同じファイルに触り、後のものが前のものの上に
-成り立っている。41 本すべてを llama.cpp `v1.1.0` に対して生成しており、fuzz 0・
+成り立っている。53 本すべてを llama.cpp `v1.1.0` に対して生成しており、fuzz 0・
 オフセット 0 で適用できる（現在の `llamaCppTag` は [patches.nix](../nix/patches.nix)
 とトップレベル README を参照）。
 
@@ -35,7 +35,7 @@ English: [patches.md](patches.md)
 パッチ番号は再利用しない。
 
 各パッチの根拠は、それを裏づける実測値と**試したうえで棄却した代案**を含めて、パッチが
-ソースに追加するコメントに全部書いてある。このページはその索引である。パッチ 32〜47 と 49・50 は
+ソースに追加するコメントに全部書いてある。このページはその索引である。パッチ 32〜47 と 49〜62 は
 例外で、測定値はソースではなくこのページにある。
 
 **適用範囲**は、そのパッチで得をするのが誰かの分類である:
@@ -1283,3 +1283,152 @@ Qwen4-35B-A3B は、thinking の有無にかかわらず、空の値をこの形
   この改行を省くと、数値・null・オブジェクトが文字列として返る。
 
 #33772 のテストは含めていない。土台が上流の修正を持った時点で消える。
+
+## Qwen4-35B-A3B の decode: 51〜62
+
+この 12 本は Qwen4-35B-A3B (`qwen4exp`、40 層) の decode から出ている。routed expert の一部は
+ホストに置いている。51〜56 は上流のプルリクエストの移植、57〜62 はこのリポジトリ独自のもので
+ある。移植は土台がその変更を持った時点で消える。付随するテストは、上流のものもこのリポジトリの
+ものもパッチに含めていない。
+
+実測は**まとめての効果だけ**で、残りのパッチ集に重ねて測った。項目に書いたものを除き、
+パッチ単独の数値は無い。P100 で UD-IQ4_XS のファイルを ctx 262,144、q4_0 KV、
+`--n-cpu-moe 40`、expert キャッシュ (46) 有りで動かし、MTP 無し、57 を有効 (`LLAMA_QSA_POOL_VIEW=1`)、
+62 を無効にして測った。
+
+| | 51〜62 無し | 51〜62 有り |
+|---|---:|---:|
+| 1 トークンの decode の GPU 時間 (40k) | 26.65 ms | **22.53 ms** |
+| 1 トークンの decode の GPU 時間 (210k) | 29.86 ms | **23.14 ms** |
+| 1 トークンあたりのカーネル発行 | 2,528 回 | **1,722 回** |
+| 繰り返し生成 (40k) | 37.8 t/s | **43.3 t/s** |
+| 繰り返し生成 (210k) | 33.4 t/s | **38.7 t/s** |
+| VRAM | 13,843 MiB | 13,845 MiB |
+
+1 トークンの MTP 下書き (`--spec-type draft-mtp --spec-draft-n-max 1`、`LLAMA_MOE_CACHE=90`) と
+併用すると 40k / 210k で 52.1 / 46.5 t/s、VRAM は 14,991 MiB である。
+
+62 を除き、この構成の temperature 0 の出力は 51〜62 の有無で**ビット一致**する (MTP 無し同士と
+MTP 有り同士で比較)。57 と 62 は**既定オフ**で、残りは既定で有効、それぞれ無効化スイッチを持つ。
+
+### 51 · `fuse-hc-post-sigmoid` — `CUDA`
+
+ggml-org/llama.cpp#33707 の移植。上流は `SCALE -> SIGMOID -> SCALE -> DSV4_HC_POST` を
+hyper-connection の post カーネルに融合する。統合した `hc_*_down_inject` を分割前にまとめて
+スケールした場合や 42 で畳み込んだ場合のように、inject の重みが `1/hc` を既に持っていると、先頭の
+`SCALE` が無くなって `SIGMOID -> SCALE -> DSV4_HC_POST` になり、融合に掛からなかった。この
+3 op の形も融合する。畳み込んでいない場合は 59 が inject に `SCALE` を戻すので、そこでは
+4 op の形のほうが使われる。`DSV4_HC_POST` を持つグラフ (DeepSeek-V4、`qwen4exp`) でしか発火しない。
+無効化: `GGML_CUDA_DISABLE_FUSE_HC_POST_SIGMOID=1`。
+
+### 52 · `topk-moe-norm-bias` — `CUDA`
+
+ggml-org/llama.cpp#32943 の移植で、`v1.1.1` に含まれる。top-k MoE の融合が、expert の重みの
+正規化で和をクランプする代わりにバイアスを足す形 (scale 1 の `SCALE`) も受け付ける。
+DeepSeek-V4.1 や、expert の重みの正規化に epsilon を持つモデルがこの形を組む。上のモデルは
+`CLAMP` で正規化するので、そこでは発火しない。無効化スイッチは無い。
+
+### 53 · `rs-read-in-place` — `model`
+
+ggml-org/llama.cpp#30139 の移植で、`v1.1.1` に含まれる。再帰状態を持つモデル (Mamba、RWKV、
+gated delta-net など `build_rs` を通るもの) で、ubatch の状態がその ubatch 自身のセルに
+あるときは、先に gather して写すのをやめ、キャッシュの行からその場で読む。ロールバックの
+スナップショット、ゼロにした状態、gated delta-net の replay 入力は従来どおり写しを通る。1 シーケンスの decode では状態の `GET_ROWS` が空に
+なるので、その gather を消費側に融合する 24 と 27 はそこでは発火しなくなる。
+無効化: `LLAMA_RS_DISABLE_IN_PLACE=1`。
+
+### 54 · `fuse-gdn-conv-state-prologue` — `CUDA (delta-net)`
+
+ggml-org/llama.cpp#33868 の移植で、上流では `v1.1.1` の後にマージされた。融合は 2 つある。
+再帰層の conv 履歴
+(`GET_ROWS`/`CONCAT` -> 状態の書き込み -> `TRANSPOSE` -> `CONT` -> `SSM_CONV` -> `SILU`) と、
+gated delta-net の前処理 (q と k の `RMS_NORM -> SCALE` 2 つ、ゲートの `ADD -> SOFTPLUS -> MUL`、
+beta の `SIGMOID`) を `GATED_DELTA_NET` のカーネルに入れるものである。23・24・39 の上に
+載せてあり、融合したカーネルは 23 と 24 の引数をそのまま持ち、`GGML_GDN_LPC=16` では 1 warp
+2 列で起動し、24 や 27 がそのノード宛ての遅延 gather を持っている間は使わない。
+
+上流との違いとして、前処理の融合を 32 トークン以下の ubatch に限った (conv の融合は上流でも
+32 トークン以下に限られている)。上流は prefill を chunked の
+テンソルコアカーネルに任せるが、Turing より前のカードはそれを取らないので、prompt の ubatch
+ではトークンごと・warp ごとに norm を計算し直すことになる。prefill は 23 と 39 の経路に残る。
+conv の入力を生かしておく割り当て上の依存も、conv の融合が発火する ubatch にだけ付ける。prompt の ubatch では
+予約する計算バッファがその入力の分だけ膨らんでいた。
+無効化: `GGML_CUDA_DISABLE_FUSE_SSM_CONV_STATE=1`、`GGML_CUDA_DISABLE_FUSE_GDN_PROLOGUE=1`。
+前処理の上限は `GGML_CUDA_GDN_PROLOGUE_MAX_TOK` (既定 32) で変えられる。
+
+### 55 · `top-k-iota-single-row` — `CUDA`
+
+ggml-org/llama.cpp#33819 の移植で、未マージ。`k == ncols` の `TOP_K` は、op が順序を
+定めていないのでソートせず `0 … ncols-1` を返す。cub の `DeviceTopK` が使えるビルドでは、
+短い 1 行も `DeviceTopK` ではなく bitonic ソートに回す。`k == ncols` の経路は 28 と 41 より
+前で走る。返るインデックスの順序はソートした場合と変わる。
+`k == ncols` の経路の無効化: `GGML_CUDA_DISABLE_TOP_K_IOTA=1`。
+
+### 56 · `top-k-warp` — `CUDA`
+
+ggml-org/llama.cpp#33986 の移植で、未マージ。512 列以下・`k` ≤ 32 の `TOP_K` の行を、
+32 レーンの warp 1 つがレジスタだけで解く。ディスパッチは上流と同じく 28 と 41 の後に置いた。
+これが通す行では、返るインデックスの順序が置き換え前のソートと異なる。
+無効化: `GGML_CUDA_DISABLE_TOP_K_WARP=1`。
+
+### 57 · `qwen4exp-qsa-pool-view` — `model`
+
+indexer はプール鍵をすべてセル番号で `get_rows` して集める。この gather は文脈とともに
+増え、40k から 210k で 2.7 ms 増える。プールが一定の間隔で並び、プール `p` の
+鍵がセル `kpool*p + kpool - 1` にあるときは、gather せずキャッシュのストライド付き view として
+読む。条件は、統合された stream が 1 つ、ubatch のシーケンスが 1 つ、そのプールがすべてその
+間隔で並び、詰め物のプールもキャッシュ内に収まり、キャッシュがデバイス上にあることで、
+外れれば gather のままである。**ビット一致。** **既定オフ**: `LLAMA_QSA_POOL_VIEW=1`。
+
+### 58 · `qwen4exp-moe-ids-no-cont` — `model`
+
+46 の expert キャッシュで、1 トークンの expert id は `k` 個の連続した値なので、ルーティング
+履歴への写しとマップの gather はその前の `CONT` を挟まずに読む。複数トークンでは履歴への写しだけ
+`CONT` を省き、マップの gather は従来どおり挟む。同じ整数を写すだけなので**ビット一致**。`LLAMA_QWEN4EXP_MOE_IDS_CONT=1` で
+`CONT` に戻る。
+
+### 59 · `qwen4exp-hc-mix-scale-silu` — `model`
+
+42 で畳み込まれていない統合 `hc_*_down_inject` は、分割の前に全体へ `1/hc` を掛けていた。
+これを半分ずつ、使う側の隣で掛けるようにする。`lo` 側の `SCALE -> SILU` は CUDA の
+1 カーネルになり、inject 側の `SCALE` は `hc_combine` に移って、上流の 4 op の
+hyper-connection post 融合に入る。各要素は同じ式を通るので**ビット一致**。42 で畳み込んだ
+場合は `SCALE` がグラフに無いので何も変わらない。`LLAMA_QWEN4EXP_HC_SHARED_SCALE=1` で
+共有の `SCALE` に戻り、`GGML_CUDA_DISABLE_FUSE_SCALE_SILU=1` で分割はそのままにカーネルだけ
+融合しない。
+
+### 60 · `qwen4exp-moe-ffn-tail` — `model`
+
+MoE ブロックの末尾を MoE の重み付き和のカーネルに入れる。routed expert の GPU 側と CPU 側の
+`ADD`、重み付き和、ゲート付き shared expert とその後の `ffn_out` の `ADD`
+(`reduction + shexp*sigmoid(gate)`) である。そのためにグラフは shared expert の `SIGMOID` と
+`MUL` を routed expert の後、`ADD` の隣に組む。行列積は 46 と同じく CPU 分割の前に展開する。
+各段は置き換える op と同じ丸めをするので**ビット一致**。32 トークン以下でだけ発火し、
+必要な割り当て上の依存もそのときだけ付けるので、prompt の ubatch はカーネルも計算バッファも
+変わらない。
+無効化: `GGML_CUDA_DISABLE_FUSE_MOE_FFN_TAIL=1`。`LLAMA_QWEN4EXP_SHEXP_GATE_EARLY=1` で
+従来のグラフの順に戻る。
+
+### 61 · `fuse-hc-post-rms-norm` — `CUDA`
+
+あるブロックの hyper-connection post と次の mix の norm、
+`[SCALE ->] SIGMOID -> SCALE -> DSV4_HC_POST -> RMS_NORM -> MUL` を、comb が恒等のとき
+(`qwen4exp`) 1 回の起動で行う。hyper-connection の出力は次の残差なので、これまでどおり
+書き出す。各要素は hyper-connection post のカーネルと同じ式を通り、norm は上流の
+`RMS_NORM` + `MUL` のカーネルを同じ dispatch で通るので、ブロック幅も和の順も変わらず
+**ビット一致**する。`float4` で読めないオペランドは融合しない。割り当て上の依存は
+32 トークン以下でだけ付ける。無効化: `GGML_CUDA_DISABLE_FUSE_HC_POST_RMS_NORM=1`。
+
+### 62 · `qwen4exp-moe-cache-batch-max` — `model`
+
+46 の expert キャッシュが有効なのは、MMVQ の上限で頭打ちにした `LLAMA_MOE_CACHE_MAXTOK`
+以下の ubatch だけだった。`LLAMA_MOE_CACHE_BATCH_MAX=<n>` を付けると `n` トークンまでの ubatch もキャッシュを
+通る。上限は `GGML_OP_OFFLOAD_MIN_BATCH − 1` なので、この変数も上げる必要がある (未設定なら
+32 で、31 より上には広がらない。767 には 768 以上が要る)。MMVQ の上限を超えると GPU の expert の
+行列積は MMQ で走るが、`v1.1.0` 以降の MMQ は共有ゼロスロットが作る重複 id を混ぜない
+(46 を参照)。**既定オフ。**
+
+`LLAMA_MOE_CACHE_BATCH_MAX=767` では 32〜767 トークンの ubatch もキャッシュを使い、会話に
+約 190 トークンを追記したときの読み込みが 1.56〜2.20 秒から 0.71〜1.08 秒になる。出力は
+この設定の無い経路と**ビット一致しない**。78 問の長文脈ベンチは 77/78 で、この設定の無い構成と
+同じである。
