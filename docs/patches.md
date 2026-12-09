@@ -2,9 +2,10 @@
 
 日本語版: [patches.ja.md](patches.ja.md)
 
-41 patches (39 performance patches, the backport 49 and the parser fix 50), grouped by scope below; the application order is the file
+53 patches (51 performance patches, the backport 49 and the parser fix 50), grouped by scope below, except
+51–62, which were measured together and are kept together at the end; the application order is the file
 numbering. Order matters: several touch the same files, and later ones build
-on earlier ones. All 41 are generated against llama.cpp `v1.1.0`, where they
+on earlier ones. All 53 are generated against llama.cpp `v1.1.0`, where they
 apply at zero fuzz and zero offset (see [patches.nix](../nix/patches.nix)
 and the top-level README for the current `llamaCppTag`).
 
@@ -38,7 +39,7 @@ Patch numbers are not reused.
 
 Every patch carries its full reasoning — including the measurements that
 justify it and the alternatives that were tried and rejected — in the comments
-it adds to the source. This page is the index. Patches 32–47, 49 and 50 are the exception:
+it adds to the source. This page is the index. Patches 32–47 and 49–62 are the exception:
 their measurements live on this page rather than in the source.
 
 **Scope** classifies who benefits:
@@ -1468,3 +1469,174 @@ What it costs, on every model that uses this parser:
 
 The tests of #33772 are left out. The patch goes away once the base carries
 upstream's fix.
+
+## Qwen4-35B-A3B decode: 51–62
+
+These twelve come from decode on Qwen4-35B-A3B (`qwen4exp`, 40 layers) with
+part of the routed experts on the host. 51–56 port upstream pull requests; 57–62
+are this repository's own. Each port goes away once the base carries it. The
+tests that come with them, upstream's and this repository's, are left out of
+the patches.
+
+They were measured **only together**, on top of the rest of the set; no patch
+has a figure of its own except where its entry gives one. On the P100 with a
+UD-IQ4_XS file at ctx 262,144, q4_0 KV, `--n-cpu-moe 40` and the expert cache
+(46), without MTP:
+
+| | without 51–62 | with 51–62 |
+|---|---:|---:|
+| GPU time per decoded token, 40k | 26.65 ms | **22.53 ms** |
+| GPU time per decoded token, 210k | 29.86 ms | **23.14 ms** |
+| kernel launches per token | 2,528 | **1,722** |
+| repeated generation, 40k | 37.8 t/s | **43.3 t/s** |
+| repeated generation, 210k | 33.4 t/s | **38.7 t/s** |
+| VRAM | 13,843 MiB | 13,845 MiB |
+
+With an MTP draft of one token (`--spec-type draft-mtp --spec-draft-n-max 1`,
+`LLAMA_MOE_CACHE=90`) the set decodes 52.1 / 46.5 t/s at 40k / 210k, at
+14,991 MiB.
+
+Except for 62, temperature-0 output is **bit-identical** with and without
+51–62, compared without MTP and with it. 57 and 62 are **off by default**; the
+rest are on, each with a kill switch.
+
+### 51 · `fuse-hc-post-sigmoid` — `CUDA`
+
+Port of ggml-org/llama.cpp#33707. Upstream fuses
+`SCALE -> SIGMOID -> SCALE -> DSV4_HC_POST` into the hyper-connection post
+kernel. When the inject weights already carry their `1/hc`, because a merged
+`hc_*_down_inject` was scaled before the split or folded by 42, the leading
+`SCALE` is gone and the chain is `SIGMOID -> SCALE -> DSV4_HC_POST`, which did not
+match. This fuses that three-op form too. Where the tensor is not folded, 59
+gives the inject its own `SCALE` again, so there the four-op form applies. Only graphs with `DSV4_HC_POST`
+(DeepSeek-V4, `qwen4exp`) reach it.
+Kill switch: `GGML_CUDA_DISABLE_FUSE_HC_POST_SIGMOID=1`.
+
+### 52 · `topk-moe-norm-bias` — `CUDA`
+
+Port of ggml-org/llama.cpp#32943, which is in `v1.1.1`. The top-k MoE fusion
+also takes an expert weight normalization that adds a bias to the weight sum
+(a `SCALE` with scale 1) instead of clamping it, as DeepSeek-V4.1 and models
+with an expert weight norm epsilon build it. The model above normalizes with
+`CLAMP`, so it does not fire there. No kill switch.
+
+### 53 · `rs-read-in-place` — `model`
+
+Port of ggml-org/llama.cpp#30139, which is in `v1.1.1`. Models with recurrent
+state (Mamba, RWKV, gated delta-net and the others that go through `build_rs`)
+read the states of a ubatch straight from the cache rows when they already sit
+in the ubatch's own cells, instead of gathering a copy first. Rollback
+snapshots, zeroed states and the gated delta-net replay inputs still go through
+the copy. On
+single-sequence decode the state `GET_ROWS` become empty, so 24 and 27, which
+fold those gathers into their consumers, no longer fire there.
+Kill switch: `LLAMA_RS_DISABLE_IN_PLACE=1`.
+
+### 54 · `fuse-gdn-conv-state-prologue` — `CUDA (delta-net)`
+
+Port of ggml-org/llama.cpp#33868, which upstream merged after `v1.1.1`. Two
+fusions: the conv history of a recurrent layer
+(`GET_ROWS`/`CONCAT` -> the state store -> `TRANSPOSE` -> `CONT` -> `SSM_CONV` -> `SILU`),
+and the gated delta-net prologue (the two `RMS_NORM -> SCALE` of q and k, the
+gate's `ADD -> SOFTPLUS -> MUL`, the beta `SIGMOID`) into the
+`GATED_DELTA_NET` kernel. It sits on top of 23, 24 and 39: the fused kernel
+keeps 23 and 24's arguments, launches two columns per warp under
+`GGML_GDN_LPC=16`, and is not taken while 24 or 27 holds a deferred gather for
+that node.
+
+Beyond upstream, the prologue fusion is limited to ubatches of up to 32 tokens,
+as the conv fusion already is upstream. Upstream leaves prefill to its chunked tensor-core kernel, which pre-Turing cards do not
+take, so there a prompt ubatch would recompute the norms in every warp of every
+token; prefill stays on 23 and 39. The allocation dependency that keeps the
+conv input alive is likewise only added where the conv fusion fires, since on a prompt
+ubatch it grew the reserved compute buffer by the size of that input.
+Kill switches: `GGML_CUDA_DISABLE_FUSE_SSM_CONV_STATE=1`,
+`GGML_CUDA_DISABLE_FUSE_GDN_PROLOGUE=1`; `GGML_CUDA_GDN_PROLOGUE_MAX_TOK`
+(default 32) moves the prologue's limit.
+
+### 55 · `top-k-iota-single-row` — `CUDA`
+
+Port of ggml-org/llama.cpp#33819, not merged yet. `TOP_K` with `k == ncols`
+returns `0 … ncols-1` without sorting, since the op leaves the order
+unspecified, and with cub's `DeviceTopK` available a single short row goes to
+the bitonic sort instead of `DeviceTopK`. The `k == ncols` path runs ahead of
+28 and 41. The indices come back in a different order than a sort would give.
+Kill switch for the `k == ncols` path: `GGML_CUDA_DISABLE_TOP_K_IOTA=1`.
+
+### 56 · `top-k-warp` — `CUDA`
+
+Port of ggml-org/llama.cpp#33986, not merged yet. A `TOP_K` row of at most 512
+columns with `k` ≤ 32 is solved by one warp in registers, on 32-lane warps.
+It is dispatched after 28 and 41, where upstream puts it.
+Kill switch: `GGML_CUDA_DISABLE_TOP_K_WARP=1`.
+
+### 57 · `qwen4exp-qsa-pool-view` — `model`
+
+The indexer gathers every pooled key by its cell with `get_rows`, and that
+gather grows with the context: by 2.7 ms from 40k to 210k. When the
+pools are laid out at a fixed stride, so that pool `p`'s pooled key sits in
+cell `kpool*p + kpool - 1`, the keys are read as a strided view of the cache
+instead. That needs one unified stream, one sequence in the ubatch, every pool
+of it at that stride, the padded pools within the cache, and the cache on the
+device; otherwise the gather stays. **Bit-identical.**
+**Off by default**: `LLAMA_QSA_POOL_VIEW=1`.
+
+### 58 · `qwen4exp-moe-ids-no-cont` — `model`
+
+With 46's expert cache, one token's expert ids are `k` contiguous values, so
+the copy into the routing history and the map gathers read them without a
+`CONT` in front. Several tokens keep it. **Bit-identical**: the same integers
+are copied. `LLAMA_QWEN4EXP_MOE_IDS_CONT=1` restores the `CONT`.
+
+### 59 · `qwen4exp-hc-mix-scale-silu` — `model`
+
+A merged `hc_*_down_inject` that 42 has not folded is scaled by `1/hc` as a
+whole before the split. This scales each half next to its consumer instead: the
+`lo` half's `SCALE -> SILU` runs as one CUDA kernel, and the inject half's
+`SCALE` moves into `hc_combine`, where upstream's four-op hyper-connection post
+fusion takes it. **Bit-identical**: each element goes through the same
+expressions. With 42's fold the `SCALE` is not in the graph and nothing
+changes. `LLAMA_QWEN4EXP_HC_SHARED_SCALE=1` restores the shared `SCALE`;
+`GGML_CUDA_DISABLE_FUSE_SCALE_SILU=1` keeps the split but not the kernel.
+
+### 60 · `qwen4exp-moe-ffn-tail` — `model`
+
+The end of the MoE block becomes part of the MoE weighted-reduction kernel:
+the `ADD` of the GPU and CPU halves of the routed experts, the weighted sum,
+and the gated shared expert with the `ffn_out` `ADD` after it
+(`reduction + shexp*sigmoid(gate)`). For that the graph builds the shared
+expert's `SIGMOID` and `MUL` after the routed experts, next to the `ADD`; its
+matmuls are still expanded before the CPU split, as in 46. Each step is rounded
+as the op it replaces, so the result is **bit-identical**. It fires for up to
+32 tokens, and only then adds the allocation dependencies it needs, so a prompt
+ubatch keeps its kernels and its compute buffer.
+Kill switches: `GGML_CUDA_DISABLE_FUSE_MOE_FFN_TAIL=1`;
+`LLAMA_QWEN4EXP_SHEXP_GATE_EARLY=1` restores the old graph order.
+
+### 61 · `fuse-hc-post-rms-norm` — `CUDA`
+
+`[SCALE ->] SIGMOID -> SCALE -> DSV4_HC_POST -> RMS_NORM -> MUL`, the
+hyper-connection post of one block and the norm of the next mix, in one launch
+when the comb is the identity, as in `qwen4exp`. The hyper-connection output is
+still written, since it is the next residual. Each element uses the same
+expressions as the hyper-connection post kernel, and the norm goes through
+upstream's `RMS_NORM` + `MUL` kernel with the same dispatch, so block size and
+summation order are unchanged: **bit-identical**. Operands that do not load as
+`float4` are left unfused. The allocation dependencies are added only for up
+to 32 tokens. Kill switch: `GGML_CUDA_DISABLE_FUSE_HC_POST_RMS_NORM=1`.
+
+### 62 · `qwen4exp-moe-cache-batch-max` — `model`
+
+46's expert cache stays active only for ubatches up to `LLAMA_MOE_CACHE_MAXTOK`,
+which is capped at the MMVQ ceiling. `LLAMA_MOE_CACHE_BATCH_MAX=<n>` lets ubatches of
+up to `n` tokens take it too, capped at `GGML_OP_OFFLOAD_MIN_BATCH − 1`, so
+that variable has to be raised as well (unset it is 32, which leaves nothing
+above 31; 767 needs at least 768). Past
+the MMVQ ceiling the GPU expert matmul runs on MMQ, which since `v1.1.0` keeps
+the shared zero slot's repeated ids apart (see 46). **Off by default.**
+
+With `LLAMA_MOE_CACHE_BATCH_MAX=767`, ubatches of 32 to 767 tokens use the
+cache, and appending about 190 tokens to a conversation takes 0.71–1.08 s
+instead of 1.56–2.20 s. Output is **not bit-identical** to the path without it.
+The 78-question long-context benchmark scores 77/78, the same as the
+configuration without it.

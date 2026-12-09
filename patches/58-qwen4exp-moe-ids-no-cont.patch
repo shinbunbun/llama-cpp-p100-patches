@@ -1,0 +1,24 @@
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 7a94dc671..1e435fe77 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -1925,12 +1925,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_moe_cached(ggml_tensor * cur, c
+     }
+     ggml_build_forward_expand(gf, weights);
+ 
++    static const bool ids_cont = getenv("LLAMA_QWEN4EXP_MOE_IDS_CONT") && atoi(getenv("LLAMA_QWEN4EXP_MOE_IDS_CONT"));
++
+     if (n_tok > 0) {
+-        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ggml_cont(ctx0, ggml_view_2d(ctx0, selected, k, 1, selected->nb[1], 0)),
++        // the first row of selected is k contiguous ids, so the copy needs no CONT in front
++        ggml_tensor * row0 = ggml_view_2d(ctx0, selected, k, 1, selected->nb[1], 0);
++        ggml_build_forward_expand(gf, ggml_cpy(ctx0, ids_cont ? ggml_cont(ctx0, row0) : row0,
+                 ggml_view_2d(ctx0, mc->hist, k, 1, mc->hist->nb[1], il*mc->hist->nb[1])));
+     }
+ 
+-    ggml_tensor * sel_flat = ggml_reshape_1d(ctx0, ggml_cont(ctx0, selected), k*n_tok);
++    // one token: its ids are k contiguous values, so they are gathered without a CONT
++    ggml_tensor * sel_flat = ggml_reshape_1d(ctx0, !ids_cont && n_tok == 1 ? selected : ggml_cont(ctx0, selected), k*n_tok);
+     ggml_tensor * ids_gpu  = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, mc->map_gpu[il], sel_flat), k, n_tok);
+     ggml_tensor * ids_cpu  = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, mc->map_cpu[il], sel_flat), k, n_tok);
+     ggml_build_forward_expand(gf, ids_cpu);

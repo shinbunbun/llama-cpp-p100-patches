@@ -1,0 +1,353 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index dc70f9778..e5d704d49 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -4247,6 +4247,101 @@ static bool ggml_cuda_match_moe_weighted_reduction(
+ }
+ 
+ 
++// the MoE reduction with its neighbours (see ggml_cuda_op_moe_weighted_reduction_ext):
++//   [ADD(experts, experts2)] MUL, VIEW..., ADD... [UNARY(SIGMOID, gate), MUL(shexp, sigmoid), ADD(reduction, MUL)]
++// with at least one optional part; a prompt ubatch keeps its kernels so the alloc deps do not grow the compute buffer
++struct ggml_cuda_moe_ffn_tail_match {
++    ggml_cuda_moe_weighted_reduction_match red;
++    const ggml_tensor * experts2   = nullptr; // null without the leading ADD
++    const ggml_tensor * shexp      = nullptr; // null without the gated shared expert
++    const ggml_tensor * gate       = nullptr;
++    ggml_tensor *       dst        = nullptr;
++    int                 node_count = 0;
++};
++
++static constexpr int64_t GGML_CUDA_MOE_FFN_TAIL_MAX_TOKENS = 32;
++
++static bool ggml_cuda_match_moe_ffn_tail(const ggml_cgraph * cgraph, int node_idx, ggml_cuda_moe_ffn_tail_match & out) {
++    const ggml_tensor * node = cgraph->nodes[node_idx];
++    if (node->op != GGML_OP_ADD && node->op != GGML_OP_MUL) {
++        return false;
++    }
++
++    const ggml_tensor * add0  = node->op == GGML_OP_ADD ? node : nullptr;
++    const int           start = add0 ? node_idx + 1 : node_idx;
++    if (start >= cgraph->n_nodes || !ggml_cuda_match_moe_weighted_reduction(cgraph, start, out.red)) {
++        return false;
++    }
++
++    const ggml_tensor * experts  = out.red.experts;
++    const ggml_tensor * experts2 = nullptr;
++    if (add0) {
++        if (experts != add0) {
++            return false;
++        }
++        const ggml_tensor * a = add0->src[0];
++        const ggml_tensor * b = add0->src[1];
++        if (!a || !b || a->type != GGML_TYPE_F32 || b->type != GGML_TYPE_F32 || add0->type != GGML_TYPE_F32 ||
++                !ggml_is_contiguous(a) || !ggml_is_contiguous(b) || !ggml_is_contiguous(add0) ||
++                !ggml_are_same_shape(a, add0) || !ggml_are_same_shape(b, add0)) {
++            return false;
++        }
++        experts  = a;
++        experts2 = b;
++    }
++
++    const ggml_tensor * red_dst  = out.red.dst;
++    const int64_t       n_tokens = red_dst->ne[1];
++    if (n_tokens > GGML_CUDA_MOE_FFN_TAIL_MAX_TOKENS) {
++        return false;
++    }
++
++    int last = start + out.red.node_count - 1;
++
++    const ggml_tensor * shexp = nullptr;
++    const ggml_tensor * gate  = nullptr;
++    if (last + 3 < cgraph->n_nodes) {
++        const ggml_tensor * sig = cgraph->nodes[last + 1];
++        const ggml_tensor * mul = cgraph->nodes[last + 2];
++        const ggml_tensor * add = cgraph->nodes[last + 3];
++        if (sig->op == GGML_OP_UNARY && ggml_get_unary_op(sig) == GGML_UNARY_OP_SIGMOID && sig->type == GGML_TYPE_F32 &&
++                mul->op == GGML_OP_MUL && mul->type == GGML_TYPE_F32 && add->op == GGML_OP_ADD && add->type == GGML_TYPE_F32) {
++            const ggml_tensor * g  = sig->src[0];
++            const ggml_tensor * sh = mul->src[0] == sig ? mul->src[1] : mul->src[1] == sig ? mul->src[0] : nullptr;
++            const bool add_ok = (add->src[0] == red_dst && add->src[1] == mul) || (add->src[1] == red_dst && add->src[0] == mul);
++            if (sh && add_ok && g->type == GGML_TYPE_F32 && ggml_is_contiguous(g) && g->ne[0] == 1 && ggml_nelements(g) == n_tokens &&
++                    ggml_is_contiguous(sig) && ggml_are_same_shape(sig, g) &&
++                    sh->type == GGML_TYPE_F32 && ggml_is_contiguous(sh) && ggml_are_same_shape(sh, red_dst) &&
++                    ggml_are_same_shape(mul, red_dst) && ggml_are_same_shape(add, red_dst) && ggml_is_contiguous(add)) {
++                shexp = sh;
++                gate  = g;
++                last += 3;
++            }
++        }
++    }
++
++    if (!experts2 && !shexp) {
++        return false;
++    }
++
++    const int count = last - node_idx + 1;
++    std::vector<ggml_op> ops(count);
++    for (int j = 0; j < count; ++j) {
++        ops[j] = cgraph->nodes[node_idx + j]->op;
++    }
++    if (!ggml_can_fuse_subgraph(cgraph, node_idx, count, ops.data(), &last, 1)) {
++        return false;
++    }
++
++    out.red.experts = experts;
++    out.experts2    = experts2;
++    out.shexp       = shexp;
++    out.gate        = gate;
++    out.dst         = cgraph->nodes[last];
++    out.node_count  = count;
++    return true;
++}
++
+ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+                                int                                       node_idx,
+                                std::initializer_list<enum ggml_op>       ops,
+@@ -5322,6 +5417,24 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+         }
+     }
+ 
++    static const bool disable_moe_tail = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSE_MOE_FFN_TAIL");
++    if (!disable_moe_tail && (node->op == GGML_OP_ADD || node->op == GGML_OP_MUL)) {
++        ggml_cuda_moe_ffn_tail_match t;
++        if (ggml_cuda_match_moe_ffn_tail(cgraph, i, t)) {
++            const int  output_idx = i + t.node_count - 1;
++            bool       ok         = ggml_cuda_check_fusion_memory_ranges(cgraph, i, t.node_count, &output_idx, 1);
++            // the split inputs are leafs, which the range check skips
++            for (const ggml_tensor * src : { t.red.experts, t.experts2, t.red.expert_scale, t.red.weights, t.shexp, t.gate }) {
++                ok = ok && (src == nullptr || !ggml_cuda_tensors_overlap(t.dst, src));
++            }
++            if (ok) {
++                ggml_cuda_op_moe_weighted_reduction_ext(*cuda_ctx, t.red.experts, t.experts2, t.red.expert_scale,
++                        t.red.weights, t.shexp, t.gate, t.dst);
++                return t.node_count - 1;
++            }
++        }
++    }
++
+     if (node->op == GGML_OP_MUL) {
+         ggml_cuda_moe_weighted_reduction_match match;
+         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+@@ -6801,6 +6914,18 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
+                 }
+             }
+ 
++            static const bool disable_moe_tail = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSE_MOE_FFN_TAIL");
++            ggml_cuda_moe_ffn_tail_match tail;
++            if (!disable_moe_tail && ggml_cuda_match_moe_ffn_tail(cgraph, i, tail)) {
++                for (const ggml_tensor * t : { tail.red.experts, tail.experts2, tail.red.expert_scale, tail.red.weights, tail.shexp, tail.gate }) {
++                    if (t != nullptr) {
++                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), tail.dst);
++                    }
++                }
++                i += tail.node_count - 1;
++                continue;
++            }
++
+             ggml_cuda_moe_weighted_reduction_match match;
+             if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
+diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
+index 11ec58497..ef3faa8db 100644
+--- a/ggml/src/ggml-cuda/moe-weighted-reduction.cu
++++ b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
+@@ -63,3 +63,96 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
+                                   (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
+     CUDA_CHECK(cudaGetLastError());
+ }
++
++// The reduction above with its neighbours folded in, each step rounded as the op it stands for:
++//   experts2: the routed experts are experts + experts2 (the ADD of the GPU and the CPU halves of a split MoE)
++//   shexp:    dst = reduction + shexp * sigmoid(gate[token]) (the gated shared expert and the ADD after it)
++template <bool two_src, bool tail>
++static __global__ void moe_weighted_reduction_ext_f32(const float * __restrict__ experts,
++                                                      const float * __restrict__ experts2,
++                                                      const float * __restrict__ expert_scale,
++                                                      const float * __restrict__ weights,
++                                                      const float * __restrict__ shexp,
++                                                      const float * __restrict__ gate,
++                                                      float * __restrict__ dst,
++                                                      const int64_t n_embd,
++                                                      const int     n_expert_used) {
++    const int64_t token = blockIdx.x;
++    const int64_t col   = (int64_t) blockIdx.y * blockDim.x + threadIdx.x;
++    if (col >= n_embd) {
++        return;
++    }
++
++    const auto expert = [&](const uint64_t row) -> float {
++        if constexpr (two_src) {
++            return __fadd_rn(experts[row * n_embd + col], experts2[row * n_embd + col]);
++        } else {
++            return experts[row * n_embd + col];
++        }
++    };
++
++    const uint64_t first_row   = (uint64_t) token * n_expert_used;
++    const float    first_scale = expert_scale != nullptr ? expert_scale[first_row] : 1.0f;
++    float          sum         = (expert(first_row) * first_scale) * weights[first_row];
++
++    for (int e = 1; e < n_expert_used; ++e) {
++        const uint64_t row   = first_row + e;
++        const float   scale = expert_scale != nullptr ? expert_scale[row] : 1.0f;
++        sum += (expert(row) * scale) * weights[row];
++    }
++
++    if constexpr (tail) {
++        const float g = 1.0f / (1.0f + expf(-gate[token]));
++        sum = __fadd_rn(sum, __fmul_rn(shexp[token * n_embd + col], g));
++    }
++    dst[token * n_embd + col] = sum;
++}
++
++void ggml_cuda_op_moe_weighted_reduction_ext(ggml_backend_cuda_context & ctx,
++                                             const ggml_tensor *         experts,
++                                             const ggml_tensor *         experts2,
++                                             const ggml_tensor *         expert_scale,
++                                             const ggml_tensor *         weights,
++                                             const ggml_tensor *         shexp,
++                                             const ggml_tensor *         gate,
++                                             ggml_tensor *               dst) {
++    GGML_ASSERT(experts->type == GGML_TYPE_F32 && ggml_is_contiguous(experts));
++    GGML_ASSERT(experts2 == nullptr || (experts2->type == GGML_TYPE_F32 && ggml_is_contiguous(experts2) &&
++                ggml_are_same_shape(experts, experts2)));
++    GGML_ASSERT(weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights));
++    GGML_ASSERT(expert_scale == nullptr || (expert_scale->type == GGML_TYPE_F32 && ggml_is_contiguous(expert_scale)));
++    GGML_ASSERT((shexp == nullptr) == (gate == nullptr));
++    GGML_ASSERT(dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst));
++
++    const int64_t n_embd        = experts->ne[0];
++    const int64_t n_expert_used = experts->ne[1];
++    const int64_t n_tokens      = experts->ne[2] * experts->ne[3];
++
++    if (shexp) {
++        GGML_ASSERT(shexp->type == GGML_TYPE_F32 && ggml_is_contiguous(shexp) && ggml_nelements(shexp) == n_embd * n_tokens);
++        GGML_ASSERT(gate->type == GGML_TYPE_F32 && ggml_is_contiguous(gate) && ggml_nelements(gate) == n_tokens);
++    }
++
++    constexpr int threads = 256;
++    const dim3 blocks(n_tokens, (n_embd + threads - 1) / threads, 1);
++    cudaStream_t stream = ctx.stream();
++
++    const float * e1 = (const float *) experts->data;
++    const float * e2 = experts2 ? (const float *) experts2->data : nullptr;
++    const float * es = expert_scale ? (const float *) expert_scale->data : nullptr;
++    const float * w  = (const float *) weights->data;
++    const float * sh = shexp ? (const float *) shexp->data : nullptr;
++    const float * g  = gate ? (const float *) gate->data : nullptr;
++    float *       d  = (float *) dst->data;
++
++    if (e2 && sh) {
++        moe_weighted_reduction_ext_f32<true, true><<<blocks, threads, 0, stream>>>(e1, e2, es, w, sh, g, d, n_embd, (int) n_expert_used);
++    } else if (e2) {
++        moe_weighted_reduction_ext_f32<true, false><<<blocks, threads, 0, stream>>>(e1, e2, es, w, sh, g, d, n_embd, (int) n_expert_used);
++    } else if (sh) {
++        moe_weighted_reduction_ext_f32<false, true><<<blocks, threads, 0, stream>>>(e1, e2, es, w, sh, g, d, n_embd, (int) n_expert_used);
++    } else {
++        moe_weighted_reduction_ext_f32<false, false><<<blocks, threads, 0, stream>>>(e1, e2, es, w, sh, g, d, n_embd, (int) n_expert_used);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
+diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cuh b/ggml/src/ggml-cuda/moe-weighted-reduction.cuh
+index b72f947ab..b7d39bad0 100644
+--- a/ggml/src/ggml-cuda/moe-weighted-reduction.cuh
++++ b/ggml/src/ggml-cuda/moe-weighted-reduction.cuh
+@@ -5,3 +5,14 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
+                                          const ggml_tensor *         expert_scale,
+                                          const ggml_tensor *         weights,
+                                          ggml_tensor *               dst);
++
++// the reduction with the ADD of two expert halves (experts2, can be null) and the gated shared expert
++// (dst = reduction + shexp*sigmoid(gate), both null when not folded) in the same kernel
++void ggml_cuda_op_moe_weighted_reduction_ext(ggml_backend_cuda_context & ctx,
++                                             const ggml_tensor *         experts,
++                                             const ggml_tensor *         experts2,
++                                             const ggml_tensor *         expert_scale,
++                                             const ggml_tensor *         weights,
++                                             const ggml_tensor *         shexp,
++                                             const ggml_tensor *         gate,
++                                             ggml_tensor *               dst);
+diff --git a/src/models/models.h b/src/models/models.h
+index 7020bbb53..55b8cb7ed 100644
+--- a/src/models/models.h
++++ b/src/models/models.h
+@@ -3140,6 +3140,8 @@ struct llama_model_qwen4exp : public llama_model_base {
+                             int   il,
+                           float   inject_scale = 1.0f);
+ 
++        ggml_tensor * gate_shexp(ggml_tensor * ffn_shexp, ggml_tensor * shared_gate, int il);
++
+         bool hc_prescaled(const ggml_tensor * w) const;
+ 
+         ggml_tensor * build_layer_attn(
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index d8cec01fb..87114d396 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <algorithm>
+ #include <cinttypes>
++#include <cstdlib>
+ 
+ // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+ static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
+@@ -2004,10 +2005,22 @@ static bool inject_late() {
+     return v;
+ }
+ 
++ggml_tensor * llama_model_qwen4exp::graph::gate_shexp(ggml_tensor * ffn_shexp, ggml_tensor * shared_gate, int il) {
++    shared_gate = ggml_sigmoid(ctx0, shared_gate);
++    cb(shared_gate, "shared_expert_gate_sigmoid", il);
++
++    ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
++    cb(ffn_shexp, "ffn_shexp_gated", il);
++    return ffn_shexp;
++}
++
+ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il, ggml_tensor * independent) {
+     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
+ 
+-    ggml_tensor * ffn_shexp = nullptr;
++    static const bool gate_early = getenv("LLAMA_QWEN4EXP_SHEXP_GATE_EARLY") && atoi(getenv("LLAMA_QWEN4EXP_SHEXP_GATE_EARLY"));
++
++    ggml_tensor * ffn_shexp   = nullptr;
++    ggml_tensor * shared_gate = nullptr;
+     if (model.layers[il].ffn_up_shexp != nullptr) {
+         // shared experts, as in the Qwen3Next reference
+         ffn_shexp =
+@@ -2020,14 +2033,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+         cb(ffn_shexp, "ffn_shexp", il);
+ 
+         // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
+-        ggml_tensor * shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
++        shared_gate = build_lora_mm(model.layers[il].ffn_gate_inp_shexp, cur);
+         cb(shared_gate, "shared_expert_gate", il);
+ 
+-        shared_gate = ggml_sigmoid(ctx0, shared_gate);
+-        cb(shared_gate, "shared_expert_gate_sigmoid", il);
+-
+-        ffn_shexp = ggml_mul(ctx0, ffn_shexp, shared_gate);
+-        cb(ffn_shexp, "ffn_shexp_gated", il);
++        if (gate_early) {
++            ffn_shexp   = gate_shexp(ffn_shexp, shared_gate, il);
++            shared_gate = nullptr;
++        } else {
++            // the SIGMOID and MUL are built after the routed experts, next to the ADD, so that CUDA folds them
++            // into the routed reduction; the matmuls still go early
++            ggml_build_forward_expand(gf, shared_gate);
++        }
+     }
+ 
+     ggml_tensor * moe_out = moe_inp && moe_inp->active && cur->ne[1] > 0 ? build_moe_cached(cur, il, ffn_shexp, inject_late() ? nullptr : independent) :
+@@ -2045,6 +2061,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+     cb(moe_out, "ffn_moe_out", il);
+ 
+     if (ffn_shexp) {
++        if (shared_gate) {
++            ffn_shexp = gate_shexp(ffn_shexp, shared_gate, il);
++        }
+         cur = ggml_add(ctx0, moe_out, ffn_shexp);
+         cb(cur, "ffn_out", il);
+     } else {
