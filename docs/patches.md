@@ -1481,7 +1481,8 @@ the patches.
 They were measured **only together**, on top of the rest of the set; no patch
 has a figure of its own except where its entry gives one. On the P100 with a
 UD-IQ4_XS file at ctx 262,144, q4_0 KV, `--n-cpu-moe 40` and the expert cache
-(46), without MTP:
+(46), without MTP, with 57 switched on (`LLAMA_QSA_POOL_VIEW=1`) and 62 left
+off:
 
 | | without 51–62 | with 51–62 |
 |---|---:|---:|

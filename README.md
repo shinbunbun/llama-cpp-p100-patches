@@ -43,7 +43,8 @@ opt-in paths. They were measured only together, on top of the rest of the set:
 GPU time per decoded token **26.65 → 22.53 ms at 40k** and **29.86 → 23.14 ms
 at 210k**, 2,528 → 1,722 kernel launches per token, and repeated generation
 37.8 → 43.3 t/s at 40k and 33.4 → 38.7 t/s at 210k, with VRAM unchanged
-(13,843 → 13,845 MiB). Except for 62, greedy output is bit-identical with and
+(13,843 → 13,845 MiB). These figures are with 57 switched on
+(`LLAMA_QSA_POOL_VIEW=1`) and 62 left off. Except for 62, greedy output is bit-identical with and
 without them. See [docs/patches.md](docs/patches.md#qwen4-35b-a3b-decode-5162).
 
 Every row in the table below carries a scope tag, and
