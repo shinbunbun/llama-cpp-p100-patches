@@ -22,8 +22,8 @@ hardware-scoped at all — kernel fusions, index-arithmetic fixes, two host-side
 sampler paths, five scheduler patches, two `top_k` paths that avoid sorting a
 whole row, gather kernels whose launch geometry matches the work, and two lookup
 tables staged in shared memory — though six of those only fire on gated
-delta-net models and four need a specific model architecture. The twelve
-added last (51–62) are described below.
+delta-net models and four need a specific model architecture; that count
+leaves out the twelve added last (51–62), which are described below.
 
 Patches 32–47 come from one workload: a 48-layer sparse-attention MoE with its
 routed experts in host memory, at a 262,144-token context. Most of them are
@@ -44,7 +44,7 @@ GPU time per decoded token **26.65 → 22.53 ms at 40k** and **29.86 → 23.14 m
 at 210k**, 2,528 → 1,722 kernel launches per token, and repeated generation
 37.8 → 43.3 t/s at 40k and 33.4 → 38.7 t/s at 210k, with VRAM unchanged
 (13,843 → 13,845 MiB). These figures are with 57 switched on
-(`LLAMA_QSA_POOL_VIEW=1`) and 62 left off. Except for 62, greedy output is bit-identical with and
+(`LLAMA_QSA_POOL_VIEW=1`) and 62 left off. Except for 62, greedy output on that model is bit-identical with and
 without them. See [docs/patches.md](docs/patches.md#qwen4-35b-a3b-decode-5162).
 
 Every row in the table below carries a scope tag, and
@@ -247,14 +247,14 @@ time and do not compose.
   come with them are left out of the patches.
 - Unless a patch says otherwise, its output is **bit-identical** to the
   unpatched build. A few do change output (09 where K needs three of the four
-  warps, 12 at the widths it takes, 15 by design, 28 in the order of the indices it returns (upstream's radix top-k, which it runs ahead of since `v0.7.0`, has no fixed order), 55 likewise when `k == ncols`, 31 once the KV cache is
+  warps, 12 at the widths it takes, 15 by design, 28 in the order of the indices it returns (upstream's radix top-k, which it runs ahead of since `v0.7.0`, has no fixed order), 55 likewise when `k == ncols`, 56 likewise on the rows it takes, 31 once the KV cache is
   longer than its chunk length, 35 where a MUL_MAT_ID moves from MMQ to MMVQ,
   36 where a speculative verify batch stops going through cuBLAS, 39 by
   reduction order, 41 because its permutation is index-ascending where the sort
   it replaced was value-descending (and upstream's radix top-k, which it now also runs ahead of, is unordered), 45 because gathered attention accumulates in top-k order (and again when the padded flash-attention kernel is taken), 46 because an
   expert moves between the CPU and the GPU, 62 because a wider ubatch takes the
   expert cache) and say so with the evidence. Of
-  those, 09, 12, 28, 31, 45 and 55 are **on by default**, and 15, 35, 36, 39, 41,
+  those, 09, 12, 28, 31, 45, 55 and 56 are **on by default**, and 15, 35, 36, 39, 41,
   46 and 62 are not. 22 is the one whose bit-identity is **measured rather than
   argued**: its `n_tokens <= 4` default comes from a dense and an MoE model
   staying identical there, not from a proof that a different compute-buffer

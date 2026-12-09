@@ -1308,7 +1308,7 @@ Qwen4-35B-A3B は、thinking の有無にかかわらず、空の値をこの形
 1 トークンの MTP 下書き (`--spec-type draft-mtp --spec-draft-n-max 1`、`LLAMA_MOE_CACHE=90`) と
 併用すると 40k / 210k で 52.1 / 46.5 t/s、VRAM は 14,991 MiB である。
 
-62 を除き、temperature 0 の出力は 51〜62 の有無で**ビット一致**する (MTP 無し同士と
+62 を除き、この構成の temperature 0 の出力は 51〜62 の有無で**ビット一致**する (MTP 無し同士と
 MTP 有り同士で比較)。57 と 62 は**既定オフ**で、残りは既定で有効、それぞれ無効化スイッチを持つ。
 
 ### 51 · `fuse-hc-post-sigmoid` — `CUDA`
@@ -1368,6 +1368,7 @@ ggml-org/llama.cpp#33819 の移植で、未マージ。`k == ncols` の `TOP_K` 
 
 ggml-org/llama.cpp#33986 の移植で、未マージ。512 列以下・`k` ≤ 32 の `TOP_K` の行を、
 32 レーンの warp 1 つがレジスタだけで解く。ディスパッチは上流と同じく 28 と 41 の後に置いた。
+これが通す行では、返るインデックスの順序が置き換え前のソートと異なる。
 無効化: `GGML_CUDA_DISABLE_TOP_K_WARP=1`。
 
 ### 57 · `qwen4exp-qsa-pool-view` — `model`
@@ -1382,8 +1383,8 @@ indexer はプール鍵をすべてセル番号で `get_rows` して集める。
 ### 58 · `qwen4exp-moe-ids-no-cont` — `model`
 
 46 の expert キャッシュで、1 トークンの expert id は `k` 個の連続した値なので、ルーティング
-履歴への写しとマップの gather はその前の `CONT` を挟まずに読む。複数トークンでは従来どおり
-`CONT` を挟む。同じ整数を写すだけなので**ビット一致**。`LLAMA_QWEN4EXP_MOE_IDS_CONT=1` で
+履歴への写しとマップの gather はその前の `CONT` を挟まずに読む。複数トークンでは履歴への写しだけ
+`CONT` を省き、マップの gather は従来どおり挟む。同じ整数を写すだけなので**ビット一致**。`LLAMA_QWEN4EXP_MOE_IDS_CONT=1` で
 `CONT` に戻る。
 
 ### 59 · `qwen4exp-hc-mix-scale-silu` — `model`

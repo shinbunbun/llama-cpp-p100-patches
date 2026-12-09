@@ -1497,7 +1497,7 @@ With an MTP draft of one token (`--spec-type draft-mtp --spec-draft-n-max 1`,
 `LLAMA_MOE_CACHE=90`) the set decodes 52.1 / 46.5 t/s at 40k / 210k, at
 14,991 MiB.
 
-Except for 62, temperature-0 output is **bit-identical** with and without
+Except for 62, temperature-0 output in this configuration is **bit-identical** with and without
 51–62, compared without MTP and with it. 57 and 62 are **off by default**; the
 rest are on, each with a kill switch.
 
@@ -1568,7 +1568,8 @@ Kill switch for the `k == ncols` path: `GGML_CUDA_DISABLE_TOP_K_IOTA=1`.
 
 Port of ggml-org/llama.cpp#33986, not merged yet. A `TOP_K` row of at most 512
 columns with `k` ≤ 32 is solved by one warp in registers, on 32-lane warps.
-It is dispatched after 28 and 41, where upstream puts it.
+It is dispatched after 28 and 41, where upstream puts it. The indices of a
+row it takes come back in a different order than the sort it replaces gives.
 Kill switch: `GGML_CUDA_DISABLE_TOP_K_WARP=1`.
 
 ### 57 · `qwen4exp-qsa-pool-view` — `model`
@@ -1586,7 +1587,8 @@ device; otherwise the gather stays. **Bit-identical.**
 
 With 46's expert cache, one token's expert ids are `k` contiguous values, so
 the copy into the routing history and the map gathers read them without a
-`CONT` in front. Several tokens keep it. **Bit-identical**: the same integers
+`CONT` in front. With several tokens the copy into the history still skips it
+and the map gathers keep it. **Bit-identical**: the same integers
 are copied. `LLAMA_QWEN4EXP_MOE_IDS_CONT=1` restores the `CONT`.
 
 ### 59 · `qwen4exp-hc-mix-scale-silu` — `model`
