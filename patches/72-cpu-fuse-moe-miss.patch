@@ -1,0 +1,320 @@
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index dc0c95bf4..9e260b4fb 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -3433,6 +3433,288 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
+     return ggml_threadpool_new_impl(tpp, NULL, NULL);
+ }
+ 
++#ifdef GGML_USE_OPENMP
++// [GGML_CPU_FUSE_MOE_MISS=1] up + gate + SWIGLU + down of the few experts that a MoE cache left to the CPU
++static bool ggml_cpu_fuse_moe_miss = false;
++
++#define MOE_MISS_MAX_TOKENS 4
++#define MOE_MISS_MAX_IDS    64
++#define MOE_MISS_HID_CHUNK  32
++#define MOE_MISS_OUT_CHUNK  64
++#define MOE_MISS_MAX_BLOCKS 16
++
++struct moe_miss_group {
++    atomic_int GGML_CACHE_ALIGN blocks_done;
++    atomic_int block_chunks_done[MOE_MISS_MAX_BLOCKS];
++    int expert;
++    int n_rows;
++    int rows[MOE_MISS_MAX_TOKENS];
++};
++
++struct moe_miss_state {
++    const struct ggml_tensor * up;
++    const struct ggml_tensor * gate;
++    const struct ggml_tensor * down;
++
++    char       * x;
++    char       * act;
++    size_t       x_size;
++    size_t       act_size;
++
++    int n_ids;
++    int n_groups;
++    int n_quant;
++    int n_zero;
++    int n_hid;
++    int n_out;
++    int n_blocks;
++    int block_size;
++    int zero[MOE_MISS_MAX_IDS];
++
++    atomic_int GGML_CACHE_ALIGN next;
++    atomic_int GGML_CACHE_ALIGN quant_done;
++    struct moe_miss_group groups[MOE_MISS_MAX_IDS];
++};
++
++static inline float * moe_miss_dst_row(const struct moe_miss_state * st, int row) {
++    return (float *) ((char *) st->down->data + (row % st->n_ids)*st->down->nb[1] + (row / st->n_ids)*st->down->nb[2]);
++}
++
++static bool moe_miss_weight_supported(const struct ggml_tensor * mm, enum ggml_type vec_dot_type) {
++    const struct ggml_tensor * w = mm->src[0];
++    return w->extra == NULL && w->ne[3] == 1 && w->nb[0] == ggml_type_size(w->type) &&
++        type_traits_cpu[w->type].vec_dot && type_traits_cpu[w->type].vec_dot_type == vec_dot_type;
++}
++
++static bool moe_miss_prepare(const struct ggml_cgraph * cgraph, const struct ggml_cplan * cplan, struct moe_miss_state * st) {
++    if (!ggml_cpu_fuse_moe_miss || cgraph->n_nodes != 4 || cplan->use_ref || cplan->n_threads < 2 || ggml_is_numa()) {
++        return false;
++    }
++
++    const struct ggml_tensor * act  = cgraph->nodes[2];
++    const struct ggml_tensor * down = cgraph->nodes[3];
++    if (cgraph->nodes[0]->op != GGML_OP_MUL_MAT_ID || cgraph->nodes[1]->op != GGML_OP_MUL_MAT_ID ||
++        act->op != GGML_OP_GLU || down->op != GGML_OP_MUL_MAT_ID || ggml_get_glu_op(act) != GGML_GLU_OP_SWIGLU || down->src[1] != act) {
++        return false;
++    }
++
++    const struct ggml_tensor * gate = act->src[0];
++    const struct ggml_tensor * up   = act->src[1];
++    if (!(gate == cgraph->nodes[0] && up == cgraph->nodes[1]) && !(gate == cgraph->nodes[1] && up == cgraph->nodes[0])) {
++        return false;
++    }
++    for (int i = 0; i < 4; i++) {
++        if ((cgraph->nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || (i < 3 && !ggml_node_has_n_uses(cgraph, i, 1))) {
++            return false;
++        }
++    }
++
++    const struct ggml_tensor * x   = up->src[1];
++    const struct ggml_tensor * ids = up->src[2];
++    if (gate->src[1] != x || gate->src[2] != ids || down->src[2] != ids || x->type != GGML_TYPE_F32 || act->type != GGML_TYPE_F32 ||
++        !ggml_is_contiguous(act) ||
++        x->nb[0] != sizeof(float) || x->ne[1] != 1 || x->ne[2] > MOE_MISS_MAX_TOKENS || x->ne[3] != 1 || ggml_nelements(ids) > MOE_MISS_MAX_IDS) {
++        return false;
++    }
++
++    const enum ggml_type vec_dot_type = type_traits_cpu[up->src[0]->type].vec_dot_type;
++    const int64_t block_size = MAX(MOE_MISS_HID_CHUNK, ggml_blck_size(vec_dot_type));
++    if (vec_dot_type == GGML_TYPE_F32 || block_size % MOE_MISS_HID_CHUNK != 0 || block_size % ggml_blck_size(vec_dot_type) != 0 ||
++        x->ne[0] % block_size != 0 || act->ne[0] % block_size != 0 || act->ne[0]/block_size > MOE_MISS_MAX_BLOCKS ||
++        !moe_miss_weight_supported(up, vec_dot_type) || !moe_miss_weight_supported(gate, vec_dot_type) || !moe_miss_weight_supported(down, vec_dot_type)) {
++        return false;
++    }
++
++    st->x_size   = ggml_row_size(vec_dot_type, x->ne[0]);
++    st->act_size = GGML_PAD(ggml_row_size(vec_dot_type, act->ne[0]), CACHE_LINE_SIZE);
++
++    const size_t act_offs = GGML_PAD(st->x_size*x->ne[2], CACHE_LINE_SIZE);
++    if (cplan->work_size < act_offs + st->act_size*ggml_nelements(ids) + CACHE_LINE_SIZE) {
++        return false;
++    }
++
++    char * work = (char *) GGML_PAD((uintptr_t) cplan->work_data, CACHE_LINE_SIZE);
++
++    st->up       = up;
++    st->gate     = gate;
++    st->down     = down;
++    st->x        = work;
++    st->act      = work + act_offs;
++    st->n_ids    = ids->ne[0];
++    st->n_groups = 0;
++    st->n_zero   = 0;
++    atomic_store_explicit(&st->next,       0, memory_order_relaxed);
++    atomic_store_explicit(&st->quant_done, 0, memory_order_relaxed);
++
++    for (int row = 0; row < (int) ggml_nelements(ids); row++) {
++        const int32_t id = *(const int32_t *) ((const char *) ids->data + (row / st->n_ids)*ids->nb[1] + (row % st->n_ids)*ids->nb[0]);
++        if (id < 0) {
++            st->zero[st->n_zero++] = row;
++            continue;
++        }
++        int g = 0;
++        while (g < st->n_groups && (st->groups[g].expert != id || st->groups[g].n_rows == MOE_MISS_MAX_TOKENS)) {
++            g++;
++        }
++        struct moe_miss_group * group = &st->groups[g];
++        if (g == st->n_groups) {
++            st->n_groups++;
++            group->expert = id;
++            group->n_rows = 0;
++            atomic_store_explicit(&group->blocks_done, 0, memory_order_relaxed);
++            for (int b = 0; b < MOE_MISS_MAX_BLOCKS; b++) {
++                atomic_store_explicit(&group->block_chunks_done[b], 0, memory_order_relaxed);
++            }
++        }
++        group->rows[group->n_rows++] = row;
++    }
++
++    st->block_size = block_size;
++    st->n_blocks   = act->ne[0]/block_size;
++    st->n_quant    = x->ne[2]*(x->ne[0]/block_size);
++    st->n_hid      = act->ne[0]/MOE_MISS_HID_CHUNK;
++    st->n_out      = (down->ne[0] + MOE_MISS_OUT_CHUNK - 1)/MOE_MISS_OUT_CHUNK;
++    return true;
++}
++
++static void moe_miss_quant(struct moe_miss_state * st, int i) {
++    const struct ggml_tensor * x = st->up->src[1];
++
++    const enum ggml_type vec_dot_type = type_traits_cpu[st->up->src[0]->type].vec_dot_type;
++
++    const int     n_per_tok = x->ne[0]/st->block_size;
++    const int     tok       = i / n_per_tok;
++    const int64_t i0        = (int64_t) (i % n_per_tok)*st->block_size;
++
++    type_traits_cpu[vec_dot_type].from_float((const float *) ((const char *) x->data + tok*x->nb[2]) + i0,
++            st->x + tok*st->x_size + ggml_row_size(vec_dot_type, i0), st->block_size);
++}
++
++static void moe_miss_hid(struct moe_miss_state * st, struct moe_miss_group * group, int chunk) {
++    const struct ggml_tensor * w_up   = st->up->src[0];
++    const struct ggml_tensor * w_gate = st->gate->src[0];
++
++    const struct ggml_tensor * act = st->down->src[1];
++
++    const enum ggml_type vec_dot_type = type_traits_cpu[w_up->type].vec_dot_type;
++
++    const int64_t i0 = (int64_t) chunk*MOE_MISS_HID_CHUNK;
++
++    float up  [MOE_MISS_HID_CHUNK];
++    float gate[MOE_MISS_HID_CHUNK];
++
++    for (int r = 0; r < group->n_rows; r++) {
++        const int    row = group->rows[r];
++        const char * x   = st->x + (row / st->n_ids)*st->x_size;
++        for (int64_t i = 0; i < MOE_MISS_HID_CHUNK; i++) {
++            type_traits_cpu[w_up->type].vec_dot(w_up->ne[0], &up[i], 0,
++                    (const char *) w_up->data + group->expert*w_up->nb[2] + (i0 + i)*w_up->nb[1], 0, x, 0, 1);
++        }
++        for (int64_t i = 0; i < MOE_MISS_HID_CHUNK; i++) {
++            type_traits_cpu[w_gate->type].vec_dot(w_gate->ne[0], &gate[i], 0,
++                    (const char *) w_gate->data + group->expert*w_gate->nb[2] + (i0 + i)*w_gate->nb[1], 0, x, 0, 1);
++        }
++        ggml_vec_swiglu_f32(MOE_MISS_HID_CHUNK, (float *) ((char *) act->data + row*act->nb[1]) + i0, gate, up);
++    }
++
++    const int     chunks_per_block = st->block_size/MOE_MISS_HID_CHUNK;
++    const int     block            = chunk/chunks_per_block;
++    const int64_t b0               = (int64_t) block*st->block_size;
++    if (atomic_fetch_add_explicit(&group->block_chunks_done[block], 1, memory_order_acq_rel) + 1 < chunks_per_block) {
++        return;
++    }
++    for (int r = 0; r < group->n_rows; r++) {
++        const int row = group->rows[r];
++        type_traits_cpu[vec_dot_type].from_float((const float *) ((const char *) act->data + row*act->nb[1]) + b0,
++                st->act + row*st->act_size + ggml_row_size(vec_dot_type, b0), st->block_size);
++    }
++    atomic_fetch_add_explicit(&group->blocks_done, 1, memory_order_release);
++}
++
++static void moe_miss_out(const struct moe_miss_state * st, const struct moe_miss_group * group, int chunk) {
++    const struct ggml_tensor * w = st->down->src[0];
++
++    const int64_t i0 = (int64_t) chunk*MOE_MISS_OUT_CHUNK;
++    const int64_t i1 = MIN(i0 + MOE_MISS_OUT_CHUNK, w->ne[1]);
++
++    for (int r = 0; r < group->n_rows; r++) {
++        const int row = group->rows[r];
++        float * dst = moe_miss_dst_row(st, row);
++        for (int64_t i = i0; i < i1; i++) {
++            type_traits_cpu[w->type].vec_dot(w->ne[0], &dst[i], 0,
++                    (const char *) w->data + group->expert*w->nb[2] + i*w->nb[1], 0, st->act + row*st->act_size, 0, 1);
++        }
++    }
++}
++
++static void moe_miss_zero(const struct moe_miss_state * st, int i) {
++    memset(moe_miss_dst_row(st, st->zero[i]), 0, st->down->ne[0]*sizeof(float));
++}
++
++static void moe_miss_wait(atomic_int * counter, int n) {
++    while (atomic_load_explicit(counter, memory_order_acquire) < n) {
++        ggml_thread_cpu_relax();
++    }
++}
++
++static void moe_miss_worker(struct moe_miss_state * st) {
++    const int end_quant = st->n_quant;
++    const int end_zero  = end_quant + st->n_zero;
++    const int end_hid   = end_zero  + st->n_groups*st->n_hid;
++    const int end_out   = end_hid   + st->n_groups*st->n_out;
++
++    int i;
++    while ((i = atomic_fetch_add_explicit(&st->next, 1, memory_order_relaxed)) < end_out) {
++        if (i < end_quant) {
++            moe_miss_quant(st, i);
++            atomic_fetch_add_explicit(&st->quant_done, 1, memory_order_release);
++            continue;
++        }
++        // the allocator may have placed the SWIGLU and the result over x
++        moe_miss_wait(&st->quant_done, st->n_quant);
++        if (i < end_zero) {
++            moe_miss_zero(st, i - end_quant);
++        } else if (i < end_hid) {
++            moe_miss_hid(st, &st->groups[(i - end_zero) / st->n_hid], (i - end_zero) % st->n_hid);
++        } else {
++            struct moe_miss_group * group = &st->groups[(i - end_hid) / st->n_out];
++            moe_miss_wait(&group->blocks_done, st->n_blocks);
++            moe_miss_out(st, group, (i - end_hid) % st->n_out);
++        }
++    }
++}
++
++static bool moe_miss_compute(const struct ggml_cgraph * cgraph, const struct ggml_cplan * cplan) {
++    struct moe_miss_state st;
++    if (!moe_miss_prepare(cgraph, cplan, &st)) {
++        return false;
++    }
++
++    if (st.n_groups == 0) {
++        for (int i = 0; i < st.n_zero; i++) {
++            moe_miss_zero(&st, i);
++        }
++        return true;
++    }
++
++    const struct ggml_threadpool * threadpool = cplan->threadpool;
++
++    #pragma omp parallel num_threads(cplan->n_threads)
++    {
++        const int ith = omp_get_thread_num();
++        if (threadpool != NULL && ith < threadpool->n_threads) {
++            ggml_thread_apply_priority(threadpool->prio);
++            if (ggml_thread_cpumask_is_valid(threadpool->workers[ith].cpumask)) {
++                ggml_thread_apply_affinity(threadpool->workers[ith].cpumask);
++            }
++        }
++        moe_miss_worker(&st);
++    }
++
++    return true;
++}
++#endif
++
+ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
+     ggml_cpu_init();
+ 
+@@ -3440,6 +3722,12 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
+     GGML_ASSERT(cplan->n_threads > 0);
+     GGML_ASSERT(cplan->work_size == 0 || cplan->work_data != NULL);
+ 
++#ifdef GGML_USE_OPENMP
++    if (moe_miss_compute(cgraph, cplan)) {
++        return cplan->abort_callback && cplan->abort_callback(cplan->abort_callback_data) ? GGML_STATUS_ABORTED : GGML_STATUS_SUCCESS;
++    }
++#endif
++
+     int n_threads                               = cplan->n_threads;
+     struct ggml_threadpool * threadpool = cplan->threadpool;
+ 
+@@ -3981,6 +4269,13 @@ void ggml_cpu_init(void) {
+             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
+         }
+ 
++#ifdef GGML_USE_OPENMP
++        {
++            const char * env = getenv("GGML_CPU_FUSE_MOE_MISS");
++            ggml_cpu_fuse_moe_miss = env != NULL && atoi(env) == 1;
++        }
++#endif
++
+         is_first_call = false;
+     }
+ 

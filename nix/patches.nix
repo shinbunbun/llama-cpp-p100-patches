@@ -65,5 +65,17 @@
     ../patches/60-qwen4exp-moe-ffn-tail.patch
     ../patches/61-fuse-hc-post-rms-norm.patch
     ../patches/62-qwen4exp-moe-cache-batch-max.patch
+    ../patches/63-mmvq-q8-staged-sm60.patch
+    ../patches/64-mmvq-q8-staged-short-sm60.patch
+    ../patches/65-fuse-scale-silu-q8-1-sm60.patch
+    ../patches/66-mmvq-q5k-staged-sm60.patch
+    ../patches/67-lightning-indexer-share-keys.patch
+    ../patches/68-fuse-unary-mul-slices.patch
+    ../patches/69-fuse-gdn-pending-rows.patch
+    ../patches/70-mtp-merge-catchup.patch
+    ../patches/71-qwen4exp-mtp-draft-vocab.patch
+    ../patches/72-cpu-fuse-moe-miss.patch
+    ../patches/73-moe-cache-upload-threads.patch
+    ../patches/74-moe-cache-cold-refresh.patch
   ];
 }

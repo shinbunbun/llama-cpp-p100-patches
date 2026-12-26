@@ -1,0 +1,298 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index db54aef53..bdd42ecc9 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -215,6 +215,12 @@ struct common_speculative_impl {
+     // (optional) serialize/restore per-seq internal state (e.g. eagle3's deferred boundary).
+     virtual bool get_state(llama_seq_id /*seq_id*/, std::vector<uint8_t> & /*data*/) const { return false; }
+     virtual void set_state(llama_seq_id /*seq_id*/, const std::vector<uint8_t> & /*data*/) {}
++
++    // decode the tokens held back by process(), if any
++    virtual bool flush(llama_seq_id /*seq_id*/) { return true; }
++
++    // number of tokens evaluated by draft() that process() will not evaluate again
++    virtual int32_t n_draft_keep(llama_seq_id /*seq_id*/) const { return 0; }
+ };
+ 
+ struct common_speculative_impl_draft_simple : public common_speculative_impl {
+@@ -1967,6 +1973,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+     int32_t n_batch_tgt = 0;
+     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+ 
++    // LLAMA_MTP_MERGE_CATCHUP, single head, single sequence, n_max == 1:
++    // the draft token of a verify batch is not decoded in process() but together with the sampled token in the next draft()
++    // its h row is verify_h[0], the sampled token stays in the memory of ctx_dft from the draft() that evaluated it
++    bool        merge_catchup = false;
++    llama_token held_id       = LLAMA_TOKEN_NULL;
++    llama_pos   held_pos      = -1; // -1 if no token is held back
++    llama_token kept_id       = LLAMA_TOKEN_NULL;
++    llama_pos   kept_pos      = -1; // -1 if draft() left no token
++    int32_t     pending_row   = -1; // device row of pending_h, -1 if it is only on the host
++
+     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
+         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
+         , params(params.draft)
+@@ -2054,6 +2070,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             }
+         }
+         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
++
++        const char * env_merge = getenv("LLAMA_MTP_MERGE_CATCHUP");
++        merge_catchup = env_merge && atoi(env_merge) != 0 && dev_rows && n_mtp_layers == 1 && n_seq == 1 && this->n_max == 1;
++        SPC_TRC("- merge the catch-up into the draft: %s\n", merge_catchup ? "yes" : "no");
+     }
+ 
+     ~common_speculative_impl_draft_mtp() override {
+@@ -2078,6 +2098,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         // reset here rather than per round, or two identical requests differ
+         common_sampler_reset(smpls[seq_id].get());
+ 
++        held_pos = -1;
++        kept_pos = -1;
++
+         const int32_t N = (int32_t) prompt.size();
+         if (N <= 0) {
+             return;
+@@ -2095,6 +2118,72 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+     }
+ 
++    llama_pos dft_pos_max() const {
++        return llama_memory_seq_pos_max(llama_get_memory(params.ctx_dft), 0);
++    }
++
++    bool hold_catchup(const common_batch & batch_in) {
++        const int32_t n_tokens = batch_in.size();
++        const auto  & tokens   = batch_in.tokens;
++
++        const bool ok = kept_pos >= 0 && n_tokens <= 2 &&
++            tokens[0].id == kept_id && tokens[0].pos[0] == kept_pos && dft_pos_max() == kept_pos &&
++            (n_tokens == 1 || (tokens[1].id != LLAMA_TOKEN_NULL && tokens[1].pos[0] == kept_pos + 1));
++        kept_pos = -1;
++        if (!ok) {
++            return false;
++        }
++
++        verify_h[0].resize((size_t) n_tokens * n_embd);
++        if (!llama_get_embeddings_nextn_rows(params.ctx_tgt, 0, n_tokens, verify_h[0].data())) {
++            return false;
++        }
++        pending_h[0].assign(verify_h[0].end() - n_embd, verify_h[0].end());
++
++        verify_h_rows[0] = n_tokens;
++        verify_row0[0]   = 0;
++        pending_row      = n_tokens - 1;
++
++        if (n_tokens == 2) {
++            held_id  = tokens[1].id;
++            held_pos = tokens[1].pos[0];
++        }
++
++        return true;
++    }
++
++    // pos_next: position of the next token to decode, a token held at or after it is dropped
++    bool flush_held(llama_pos pos_next) {
++        const llama_pos pos = held_pos;
++        held_pos = -1;
++
++        if (pos < 0 || pos >= pos_next || dft_pos_max() != pos - 1) {
++            return true;
++        }
++
++        batch.clear();
++        const int32_t idx = batch.add(held_id, pos, 0, false);
++        batch.set_embd_state(idx, { verify_h[0].data(), 1, (size_t) n_embd });
++
++        const int32_t rc = llama_process(params.ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
++        batch.clear();
++        if (rc != 0) {
++            SPC_ERR("llama_process(ctx_dft) failed rc=%d (pos=%d)\n", (int) rc, (int) pos);
++            return false;
++        }
++
++        return true;
++    }
++
++    bool flush(llama_seq_id /*seq_id*/) override {
++        kept_pos = -1;
++        return flush_held(std::numeric_limits<llama_pos>::max());
++    }
++
++    int32_t n_draft_keep(llama_seq_id /*seq_id*/) const override {
++        return kept_pos >= 0 ? 1 : 0;
++    }
++
+     bool process(const common_batch & batch_in) override {
+         if (batch_in.size() <= 0) {
+             return true;
+@@ -2106,6 +2195,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+ 
+         const int32_t n_tokens = batch_in.size();
+ 
++        if (merge_catchup) {
++            pending_row = -1;
++            if (hold_catchup(batch_in)) {
++                return true;
++            }
++            if (!flush_held(batch_in.tokens[0].pos[0])) {
++                return false;
++            }
++        }
++
+         // remember the first and last batch index for each sequence
+         std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
+         std::fill(i_batch_end.begin(), i_batch_end.end(), -1);
+@@ -2225,6 +2324,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 // the rows stay on the device until the next target decode, only the pending row comes to the host
+                 verify_row0[seq_id] = h_offset;
+                 llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
++                if (merge_catchup) {
++                    pending_row = h_offset + h_rows - 1;
++                }
+                 continue;
+             }
+ 
+@@ -2275,8 +2377,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 common_sampler_reset(smpls[seq_id].get());
+             }
+ 
++            if (merge_catchup) {
++                if (held_pos >= 0 && held_pos == dp.pos0 - 1 && pending_row > 0 && dft_pos_max() == held_pos - 1) {
++                    batch.set_embd_state_row(batch.add(held_id, held_pos, seq_id, false), pending_row - 1);
++                } else {
++                    flush_held(dp.pos0);
++                }
++            }
++
+             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
+-            batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
++            if (pending_row >= 0) {
++                batch.set_embd_state_row(idx, pending_row);
++            } else {
++                batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
++            }
+ 
+             i_last[seq_id] = idx;
+ 
+@@ -2309,6 +2423,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
+                 break;
+             }
++            if (merge_catchup) {
++                held_pos = -1;
++                kept_id  = dparams[0].id_last;
++                kept_pos = dparams[0].pos0;
++            }
+ 
+             // rebuild the batch for the next step: the growing-KV paths re-add only the
+             // new token (the KV already holds the prefix), while chained heads re-add the
+@@ -2419,6 +2538,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+         }
+ 
+         const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
++        if (merge_catchup) {
++            if (n_accepted == 0) {
++                held_pos = -1;
++            }
++            pending_row = verify_row0[seq_id] + i_h;
++        }
+         if (dev_rows) {
+             // process() already fetched the last row
+             if (i_h != n_rows - 1) {
+@@ -2451,6 +2576,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+             return;
+         }
+         std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
++
++        held_pos    = -1;
++        kept_pos    = -1;
++        pending_row = -1;
+     }
+ };
+ 
+@@ -3712,6 +3841,34 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
+     }
+ }
+ 
++bool common_speculative_flush(common_speculative * spec, llama_seq_id seq_id) {
++    bool result = true;
++
++    if (spec == nullptr) {
++        return result;
++    }
++
++    for (auto & impl : spec->impls) {
++        result = impl->flush(seq_id) && result;
++    }
++
++    return result;
++}
++
++int32_t common_speculative_n_draft_keep(const common_speculative * spec, llama_seq_id seq_id) {
++    int32_t n_keep = 0;
++
++    if (spec == nullptr) {
++        return n_keep;
++    }
++
++    for (const auto & impl : spec->impls) {
++        n_keep = std::max(n_keep, impl->n_draft_keep(seq_id));
++    }
++
++    return n_keep;
++}
++
+ void common_speculative_print_stats(const common_speculative * spec) {
+     if (spec == nullptr) {
+         return;
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f35..1125eb6bd 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -99,6 +99,12 @@ void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t
+ bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);
+ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id, const std::vector<uint8_t> & data);
+ 
++// decode the tokens the implementations hold back, call before the memory of the draft context is saved or shifted
++bool common_speculative_flush(common_speculative * spec, llama_seq_id seq_id);
++
++// number of tokens evaluated by common_speculative_draft() that must stay in the memory of the draft context
++int32_t common_speculative_n_draft_keep(const common_speculative * spec, llama_seq_id seq_id);
++
+ // print statistics about the speculative decoding
+ void common_speculative_print_stats(const common_speculative * spec);
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index a9040260c..61ec8f9d9 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -689,6 +689,8 @@ struct server_slot {
+                 prompt_clear();
+             }
+ 
++            common_speculative_flush(spec, id);
++
+             callback_on_reset(*this);
+ 
+             reset();
+@@ -3785,6 +3787,8 @@ private:
+ 
+                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
+ 
++                common_speculative_flush(spec.get(), slot.id);
++
+                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
+                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
+ 
+@@ -3911,7 +3915,9 @@ private:
+                     GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                 }
+ 
+-                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1, -1)) {
++                const int32_t n_keep = common_speculative_n_draft_keep(spec.get(), slot.id);
++
++                if (!llama_memory_seq_rm(llama_get_memory(ctx_dft), slot.id, ckpt.pos_max + 1 + n_keep, -1)) {
+                     GGML_ABORT("failed to remove sequence %d\n", slot.id);
+                 }
+             }

@@ -1,0 +1,33 @@
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index c3650a70c..c3fbd0724 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -676,6 +676,7 @@ struct llama_model_qwen4exp::moe_cache {
+     bool    hist_pending = false;
+     int64_t warm      = 0;
+     int64_t warm_left = 0;
++    int64_t cold      = 0; // [LLAMA_MOE_CACHE_COLD=<n>] refresh at 4, 8, 16, .. passes until n were recorded
+ 
+     std::unique_ptr<moe_cache_uploader> uploader;
+ 
+@@ -813,6 +814,8 @@ llama_model_qwen4exp::moe_cache * llama_model_qwen4exp::moe_cache_get() const {
+         mc->warm = e ? std::max<int64_t>(0, atoll(e)) : 32;
+     }
+ 
++    if (const char * v = getenv("LLAMA_MOE_CACHE_COLD")) { mc->cold = std::max<int64_t>(0, atoll(v)); }
++
+     mc->buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(mc->ctx.get(), ggml_backend_dev_buffer_type(dev)));
+     if (!mc->buf) {
+         LLAMA_LOG_WARN("%s: expert cache disabled: allocation failed\n", __func__);
+@@ -890,7 +893,10 @@ public:
+             mc->hist_pending = false;
+         }
+ 
+-        const int64_t interval = mc->warm_left > 0 ? std::min<int64_t>(8, mc->interval) : mc->interval;
++        int64_t interval = mc->warm_left > 0 ? std::min<int64_t>(8, mc->interval) : mc->interval;
++        if (mc->n_rec < mc->cold) {
++            interval = std::min(interval, std::max<int64_t>(4, mc->n_rec/2));
++        }
+         if (mc->warm_left > 0) {
+             mc->warm_left--;
+         }

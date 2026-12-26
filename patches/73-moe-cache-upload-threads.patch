@@ -1,0 +1,179 @@
+Refill the expert cache through pinned staging buffers filled by several threads.
+Off by default: LLAMA_MOE_CACHE_UPLOAD_THREADS=<n>.
+
+The layout, two pinned chunks per thread used in turn, follows
+ggml-org/llama.cpp#34149 (MIT, open). It is written against the ggml-backend API;
+no code was taken from it.
+
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index 7842c08ca..c3650a70c 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -4,8 +4,12 @@
+ #include "llama-memory-recurrent.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cinttypes>
+ #include <cstdlib>
++#include <cstring>
++#include <system_error>
++#include <thread>
+ 
+ // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+ static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
+@@ -549,6 +553,102 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
+     return cur;
+ }
+ 
++// [LLAMA_MOE_CACHE_UPLOAD_THREADS=<n>] each thread copies slices into its own two pinned chunks and queues
++// them on one stream, so the host copies overlap with the transfers
++struct moe_cache_uploader {
++    struct job {
++        ggml_tensor * dst;
++        size_t        offset;
++        const char  * src;
++        size_t        size;
++    };
++
++    ggml_backend_ptr                  backend;
++    ggml_backend_buffer_ptr           host;
++    std::vector<ggml_backend_event_t> done; // two per thread
++    std::vector<job>                  jobs;
++    size_t                            chunk = 0;
++
++    ~moe_cache_uploader() {
++        if (backend) {
++            ggml_backend_synchronize(backend.get());
++        }
++        for (ggml_backend_event_t ev : done) {
++            ggml_backend_event_free(ev);
++        }
++    }
++
++    bool init(ggml_backend_dev_t dev, int n_threads, size_t max_slice) {
++        // run() queues from several threads on one backend, which only a CUDA / HIP stream allows
++        const char * reg = ggml_backend_reg_name(ggml_backend_dev_backend_reg(dev));
++        if (strcmp(reg, "CUDA") != 0 && strcmp(reg, "ROCm") != 0) {
++            return false;
++        }
++        ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
++        if (!buft) {
++            return false;
++        }
++        chunk = std::max<size_t>(4u << 20, max_slice);
++        backend.reset(ggml_backend_dev_init(dev, nullptr));
++        host.reset(ggml_backend_buft_alloc_buffer(buft, 2*n_threads*chunk));
++        if (!backend || !host) {
++            return false;
++        }
++        for (int i = 0; i < 2*n_threads; ++i) {
++            ggml_backend_event_t ev = ggml_backend_event_new(dev);
++            if (!ev) {
++                return false;
++            }
++            done.push_back(ev);
++        }
++        return true;
++    }
++
++    void run() {
++        if (jobs.empty()) {
++            return;
++        }
++        ggml_backend_synchronize(backend.get());
++
++        std::atomic<size_t> next { 0 };
++        auto worker = [&](size_t t) {
++            char * base = (char *) ggml_backend_buffer_get_base(host.get()) + 2*t*chunk;
++            size_t half = 0;
++            size_t fill = 0;
++            for (size_t j = next++; j < jobs.size(); j = next++) {
++                const job & jb = jobs[j];
++                if (fill + jb.size > chunk) {
++                    ggml_backend_event_record(done[2*t + half], backend.get());
++                    half ^= 1;
++                    fill  = 0;
++                    ggml_backend_event_synchronize(done[2*t + half]);
++                }
++                char * p = base + half*chunk + fill;
++                memcpy(p, jb.src, jb.size);
++                ggml_backend_tensor_set_async(backend.get(), jb.dst, p, jb.offset, jb.size);
++                fill += jb.size;
++            }
++        };
++
++        const size_t n_threads = std::min(done.size()/2, jobs.size());
++        std::vector<std::thread> threads;
++        threads.reserve(n_threads);
++        try {
++            for (size_t t = 1; t < n_threads; ++t) {
++                threads.emplace_back(worker, t);
++            }
++        } catch (const std::system_error & e) {
++            LLAMA_LOG_WARN("%s: expert upload with %zu of %zu threads: %s\n", __func__, threads.size() + 1, n_threads, e.what());
++        }
++        worker(0);
++        for (std::thread & th : threads) {
++            th.join();
++        }
++        ggml_backend_synchronize(backend.get());
++        jobs.clear();
++    }
++};
++
+ struct llama_model_qwen4exp::moe_cache {
+     ~moe_cache() { ggml_backend_sched_clear_staging_area(buf.get()); }
+ 
+@@ -577,6 +677,8 @@ struct llama_model_qwen4exp::moe_cache {
+     int64_t warm      = 0;
+     int64_t warm_left = 0;
+ 
++    std::unique_ptr<moe_cache_uploader> uploader;
++
+     // the buffer doubles as the scheduler's staging area while no graph uses the cache
+     uint64_t stage_epoch = 0;
+ 
+@@ -722,6 +824,18 @@ llama_model_qwen4exp::moe_cache * llama_model_qwen4exp::moe_cache_get() const {
+     LLAMA_LOG_INFO("%s: expert cache: %lld slots per layer, %.2f MiB\n", __func__, (long long) n_slot,
+             ggml_backend_buffer_get_size(mc->buf.get())/1024.0/1024.0);
+ 
++    if (const char * v = getenv("LLAMA_MOE_CACHE_UPLOAD_THREADS"); v && atoi(v) > 0) {
++        size_t max_slice = 0;
++        for (int64_t il = 0; il < n_layer; ++il) {
++            max_slice = std::max({ max_slice, (size_t) mc->up[il]->nb[2], (size_t) mc->gate[il]->nb[2], (size_t) mc->down[il]->nb[2] });
++        }
++        mc->uploader = std::make_unique<moe_cache_uploader>();
++        if (!mc->uploader->init(dev, std::min(atoi(v), 16), max_slice)) {
++            LLAMA_LOG_WARN("%s: staged expert uploads disabled: not a CUDA / HIP device, or no pinned memory, stream or event\n", __func__);
++            mc->uploader.reset();
++        }
++    }
++
+     mc->slot_of.assign(n_layer, std::vector<int32_t>(mc->n_expert, -1));
+     mc->in_slot.assign(n_layer, std::vector<int32_t>(n_slot, -1));
+     mc->counts .assign(n_layer, std::vector<int32_t>(mc->n_expert, 0));
+@@ -840,7 +954,12 @@ private:
+                 const auto & l = model.layers[il];
+                 for (auto [dst, src] : { std::make_pair(mc.up[il], l.ffn_up_exps), std::make_pair(mc.gate[il], l.ffn_gate_exps),
+                                          std::make_pair(mc.down[il], l.ffn_down_exps) }) {
+-                    ggml_backend_tensor_set(dst, (const char *) src->data + e*src->nb[2], s*dst->nb[2], src->nb[2]);
++                    const char * data = (const char *) src->data + e*src->nb[2];
++                    if (mc.uploader) {
++                        mc.uploader->jobs.push_back({ dst, s*dst->nb[2], data, src->nb[2] });
++                    } else {
++                        ggml_backend_tensor_set(dst, data, s*dst->nb[2], src->nb[2]);
++                    }
+                 }
+                 mc.slot_of[il][e] = s;
+                 mc.in_slot[il][s] = e;
+@@ -850,6 +969,9 @@ private:
+                 mc.upload_maps(il);
+             }
+         }
++        if (mc.uploader) {
++            mc.uploader->run();
++        }
+         mc.since = 0;
+     }
+ };

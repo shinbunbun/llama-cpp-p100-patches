@@ -1,0 +1,192 @@
+SCALE -> SILU -> MUL_MAT(Q8_0): quantize the activation in the kernel that computes it (sm_60).
+Off by default: GGML_CUDA_FUSE_SILU_Q8_1=1.
+
+The idea of this fusion comes from https://github.com/Kmic-68/llama.cpp,
+branch p100-moe (MIT), commit 80f3fa80d. The code here is separate.
+
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 697d8b9ea..042d9a308 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -6496,6 +6496,14 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+         }
+     }
+ 
++    static const bool fuse_silu_q8_1 = ggml_cuda_env_flag("GGML_CUDA_FUSE_SILU_Q8_1");
++    if (fuse_silu_q8_1 && node->op == GGML_OP_SCALE &&
++            ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_MUL_MAT }, { i + 2 }) &&
++            ggml_get_unary_op(cgraph->nodes[i + 1]) == GGML_UNARY_OP_SILU &&
++            ggml_cuda_scale_silu_mul_mat_vec_q(*cuda_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
++        return 2;
++    }
++
+     static const bool disable_scale_silu = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSE_SCALE_SILU");
+     if (node->op == GGML_OP_SCALE && i + 1 < cgraph->n_nodes && !disable_scale_silu) {
+         ggml_tensor * silu = cgraph->nodes[i + 1];
+diff --git a/ggml/src/ggml-cuda/mmvq-q8-sm60.cu b/ggml/src/ggml-cuda/mmvq-q8-sm60.cu
+index 151159e95..3267e8042 100644
+--- a/ggml/src/ggml-cuda/mmvq-q8-sm60.cu
++++ b/ggml/src/ggml-cuda/mmvq-q8-sm60.cu
+@@ -1,5 +1,6 @@
+ #include "mmvq-q8-sm60.cuh"
+ #include "quantize.cuh"
++#include "unary.cuh"
+ #include "vecdotq.cuh"
+ 
+ // Bit-identical to mul_mat_vec_q: the thread -> weights mapping, the partial sums and the reduction order must stay the same.
+@@ -149,6 +150,42 @@ static void launch_q8_0_staged(
+     CUDA_CHECK(cudaGetLastError());
+ }
+ 
++__launch_bounds__(CUDA_QUANTIZE_BLOCK_SIZE, 1)
++static __global__ void quantize_scale_silu_q8_1(
++        const float * __restrict__ x, block_q8_1 * __restrict__ y, const float scale, const float bias, const int ne0,
++        const int stride_col_x, const int stride_col_y) {
++    const int i0 = CUDA_QUANTIZE_BLOCK_SIZE*blockIdx.x + threadIdx.x;
++    if (i0 >= ne0) {
++        return;
++    }
++
++    const float xi   = ggml_cuda_op_silu_single(scale*x[blockIdx.y*stride_col_x + i0] + bias);
++    const float amax = warp_reduce_max<QK8_1>(fabsf(xi));
++
++    const float  d = amax / 127.0f;
++    const int8_t q = amax == 0.0f ? 0 : roundf(xi / d);
++
++    const int sum = warp_reduce_sum<QK8_1>((int) q);
++
++    block_q8_1 & yb = y[blockIdx.y*stride_col_y + i0/QK8_1];
++    yb.qs[i0 % QK8_1] = q;
++    if (i0 % QK8_1 == 0) {
++        yb.ds = make_half2(d, d * sum);
++    }
++}
++
++void ggml_cuda_quantize_scale_silu_q8_1(
++        const ggml_tensor * scale_node, void * y, const int stride_col_y, cudaStream_t stream) {
++    const ggml_tensor * x = scale_node->src[0];
++    GGML_ASSERT(x->type == GGML_TYPE_F32 && x->ne[0] % QK8_1 == 0 && x->ne[2] == 1 && x->ne[3] == 1);
++
++    const dim3 grid((x->ne[0] + CUDA_QUANTIZE_BLOCK_SIZE - 1)/CUDA_QUANTIZE_BLOCK_SIZE, x->ne[1]);
++    quantize_scale_silu_q8_1<<<grid, CUDA_QUANTIZE_BLOCK_SIZE, 0, stream>>>(
++        (const float *) x->data, (block_q8_1 *) y, ggml_get_op_params_f32(scale_node, 0), ggml_get_op_params_f32(scale_node, 1),
++        x->ne[0], x->nb[1]/sizeof(float), stride_col_y);
++    CUDA_CHECK(cudaGetLastError());
++}
++
+ bool ggml_cuda_mmvq_q8_sm60(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const char * src1_q8_1,
+         const int stride_col_y, ggml_tensor * dst) {
+diff --git a/ggml/src/ggml-cuda/mmvq-q8-sm60.cuh b/ggml/src/ggml-cuda/mmvq-q8-sm60.cuh
+index 006833085..887c61971 100644
+--- a/ggml/src/ggml-cuda/mmvq-q8-sm60.cuh
++++ b/ggml/src/ggml-cuda/mmvq-q8-sm60.cuh
+@@ -2,6 +2,9 @@
+ 
+ #include "common.cuh"
+ 
++// y = q8_1(silu(scale*x + bias)) for the SCALE node, same values as SCALE, SILU and quantize_row_q8_1_cuda in turn
++void ggml_cuda_quantize_scale_silu_q8_1(const ggml_tensor * scale_node, void * y, int stride_col_y, cudaStream_t stream);
++
+ // Q8_0 matvec with staged 16-byte weight loads for sm_60, 1-2 columns, bit-identical to mul_mat_vec_q.
+ // K = 2048 (4096 rows or more) and 8192: GGML_CUDA_Q8_STAGED_LONG=1. K = 256: GGML_CUDA_Q8_STAGED_SHORT=1.
+ // Returns false without launching anything when the shape does not qualify.
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index ba548c02a..5382cfcff 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1696,6 +1696,52 @@ static void mul_mat_vec_q_switch_type(
+     }
+ }
+ 
++static char * q8_1_cache_claim(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src1, cudaStream_t stream, const size_t size,
++        const int64_t ne10_padded, const int64_t s11, const int64_t s12, const int64_t s13) {
++    if (size > ctx.q8_1_cache_cap) {
++        ctx.q8_1_cache_free();
++        ggml_cuda_set_device(ctx.device);
++        CUDA_CHECK(cudaMalloc((void **) &ctx.q8_1_cache_mem, size));
++        ctx.q8_1_cache_cap = size;
++    }
++
++    ctx.q8_1_cache_src1   = src1;
++    ctx.q8_1_cache_data   = src1->data;
++    ctx.q8_1_cache_stream = stream;
++    ctx.q8_1_cache_size   = size;
++    ctx.q8_1_cache_s[0]   = ne10_padded;
++    ctx.q8_1_cache_s[1]   = s11;
++    ctx.q8_1_cache_s[2]   = s12;
++    ctx.q8_1_cache_s[3]   = s13;
++
++    return ctx.q8_1_cache_mem;
++}
++
++bool ggml_cuda_scale_silu_mul_mat_vec_q(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * scale_node, const ggml_tensor * silu, ggml_tensor * dst) {
++    const ggml_tensor * x    = scale_node->src[0];
++    const ggml_tensor * src0 = dst->src[0];
++    cudaStream_t stream = ctx.stream();
++
++    if (dst->src[1] != silu || silu->src[0] != scale_node || src0->type != GGML_TYPE_Q8_0 || src0->ne[0] > 512 ||
++            silu->ne[1] > 2 || ggml_nrows(silu) != silu->ne[1] || ggml_nrows(src0) != src0->ne[1] ||
++            x->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
++            !ggml_are_same_shape(x, silu) || !ggml_is_contiguous_rows(x) || !ggml_is_contiguous_rows(silu) ||
++            ggml_backend_buffer_get_usage(src0->buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE ||
++            ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_PASCAL ||
++            (ctx.q8_1_cache_stream != nullptr && ctx.q8_1_cache_stream != stream)) {
++        return false;
++    }
++
++    const int64_t ne10_padded = GGML_PAD(silu->ne[0], MATRIX_ROW_PADDING);
++    char * y = q8_1_cache_claim(ctx, silu, stream, silu->ne[1]*ne10_padded*sizeof(block_q8_1)/QK8_1, ne10_padded,
++        silu->nb[1]/sizeof(float), silu->nb[2]/sizeof(float), silu->nb[3]/sizeof(float));
++    ggml_cuda_quantize_scale_silu_q8_1(scale_node, y, ne10_padded/QK8_1, stream);
++    ggml_cuda_mul_mat_vec_q(ctx, src0, silu, nullptr, dst);
++    return true;
++}
++
+ void ggml_cuda_mul_mat_vec_q(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+         const ggml_cuda_mm_fusion_args_host * fusion) {
+@@ -1840,24 +1886,9 @@ void ggml_cuda_mul_mat_vec_q(
+ 
+             quantize_row_q8_1_cuda(src1_d, src1_q8_1_d, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+         } else {
+-            if (q8_1_size > ctx.q8_1_cache_cap) {
+-                ctx.q8_1_cache_free();
+-                ggml_cuda_set_device(ctx.device);
+-                CUDA_CHECK(cudaMalloc((void **) &ctx.q8_1_cache_mem, q8_1_size));
+-                ctx.q8_1_cache_cap = q8_1_size;
+-            }
+-            src1_q8_1_d = ctx.q8_1_cache_mem;
++            src1_q8_1_d = q8_1_cache_claim(ctx, src1, stream, q8_1_size, ne10_padded, s11, s12, s13);
+ 
+             quantize_row_q8_1_cuda(src1_d, src1_q8_1_d, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+-
+-            ctx.q8_1_cache_src1   = src1;
+-            ctx.q8_1_cache_data   = src1->data;
+-            ctx.q8_1_cache_stream = stream;
+-            ctx.q8_1_cache_size   = q8_1_size;
+-            ctx.q8_1_cache_s[0]   = ne10_padded;
+-            ctx.q8_1_cache_s[1]   = s11;
+-            ctx.q8_1_cache_s[2]   = s12;
+-            ctx.q8_1_cache_s[3]   = s13;
+         }
+     }
+ 
+diff --git a/ggml/src/ggml-cuda/mmvq.cuh b/ggml/src/ggml-cuda/mmvq.cuh
+index 33cdad2cf..5acbcaec6 100644
+--- a/ggml/src/ggml-cuda/mmvq.cuh
++++ b/ggml/src/ggml-cuda/mmvq.cuh
+@@ -18,6 +18,11 @@ int ggml_cuda_mmvq_mmid_cap();
+ void ggml_cuda_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
+     const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst, const ggml_cuda_mm_fusion_args_host * fusion = nullptr);
+ 
++// SCALE -> SILU -> MUL_MAT(Q8_0): the activation is quantized straight from the SCALE input, neither SCALE nor SILU output is written.
++// Returns false without launching anything when the shapes do not qualify.
++bool ggml_cuda_scale_silu_mul_mat_vec_q(ggml_backend_cuda_context & ctx,
++    const ggml_tensor * scale_node, const ggml_tensor * silu, ggml_tensor * dst);
++
+ void ggml_cuda_op_mul_mat_vec_q(
+     ggml_backend_cuda_context & ctx,
+     const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, const char * src0_dd_i, const float * src1_ddf_i,
