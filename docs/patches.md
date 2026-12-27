@@ -2,10 +2,10 @@
 
 日本語版: [patches.ja.md](patches.ja.md)
 
-53 patches (51 performance patches, the backport 49 and the parser fix 50), grouped by scope below, except
-51–62, which were measured together and are kept together at the end; the application order is the file
+65 patches (63 performance patches, the backport 49 and the parser fix 50), grouped by scope below, except
+51–62 and 63–74, two groups which were each measured together and are kept together at the end; the application order is the file
 numbering. Order matters: several touch the same files, and later ones build
-on earlier ones. All 53 are generated against llama.cpp `v1.1.0`, where they
+on earlier ones. All 65 are generated against llama.cpp `v1.1.0`, where they
 apply at zero fuzz and zero offset (see [patches.nix](../nix/patches.nix)
 and the top-level README for the current `llamaCppTag`).
 
@@ -39,7 +39,7 @@ Patch numbers are not reused.
 
 Every patch carries its full reasoning — including the measurements that
 justify it and the alternatives that were tried and rejected — in the comments
-it adds to the source. This page is the index. Patches 32–47 and 49–62 are the exception:
+it adds to the source. This page is the index. Patches 32–47 and 49–74 are the exception:
 their measurements live on this page rather than in the source.
 
 **Scope** classifies who benefits:
@@ -1089,7 +1089,7 @@ graph that reaches the cap, and only this workload has been shown to need it.
 ### 15 · `mtp-draft-vocab` — `model`
 
 Restricts the vocabulary of the **MTP draft head only**, on the qwen35 and
-qwen35moe MTP graphs (other architectures ignore it with a warning, and at
+qwen35moe MTP graphs, and with 71 on qwen4exp (other architectures ignore it with a warning, and at
 `v1.1.0` so does a Hadamard-folded LM head). Splitting a width-1
 Q4_1 GEMV by grid X shows 12.7% of it is one tensor — `output.weight`, 606 MiB
 — at 1188.8 µs per call, 535 GB/s, 73% of HBM2 peak: purely bandwidth-bound.
@@ -1643,3 +1643,206 @@ cache, and appending about 190 tokens to a conversation takes 0.71–1.08 s
 instead of 1.56–2.20 s. Output is **not bit-identical** to the path without it.
 The 78-question long-context benchmark scores 77/78, the same as the
 configuration without it.
+
+## Qwen4-35B-A3B decode: 63–74
+
+A second round on the model of 51–62 (`qwen4exp`, 40 layers, `--n-cpu-moe 40`,
+the expert cache 46), this time mostly with an MTP draft of one token
+(`--spec-type draft-mtp --spec-draft-n-max 1`). **Every one of them is
+off by default.** Where an idea comes from another repository or an open pull request,
+the text at the top of the patch file names it.
+
+| Variable | Patch | Bit-identical |
+|---|---|---|
+| `GGML_CUDA_Q8_STAGED_LONG=1` | 63 | yes |
+| `GGML_CUDA_Q8_STAGED_SHORT=1` | 64 | yes |
+| `GGML_CUDA_FUSE_SILU_Q8_1=1` | 65 | yes |
+| `GGML_CUDA_Q5K_STAGED=1` | 66 | yes |
+| `GGML_CUDA_INDEXER_SHARE_KEYS=1` | 67 | yes |
+| `GGML_CUDA_FUSE_UNARY_MUL_SLICES=1` | 68 | yes |
+| `GGML_CUDA_FUSE_GDN_PENDING_ROWS=1` | 69 | yes |
+| `LLAMA_MTP_MERGE_CATCHUP=1` | 70 | no |
+| `LLAMA_MTP_DRAFT_VOCAB=<token list>` | 71 | no |
+| `GGML_CPU_FUSE_MOE_MISS=1` | 72 | yes |
+| `LLAMA_MOE_CACHE_UPLOAD_THREADS=<n>` | 73 | yes |
+| `LLAMA_MOE_CACHE_COLD=<n>` | 74 | no |
+
+"Yes" was checked with the nine of them on together against all of them off:
+temperature-0 and temperature-0.6 output, token counts and MTP accept counts are the
+same at 40k and 210k, with and without MTP. The three "no" change which experts
+the GPU and the CPU compute, or which drafts are accepted, not how a token is
+verified.
+
+The tests that come with 63–68 are left out of the patches, as with 51–62. With them,
+the affected operators pass in `test-backend-ops` with the variables of 63–69 set and
+unset (`MUL_MAT` q8_0 170 cases, Q5_K at K = 2048 12, `SCALE_SILU_MUL_MAT` 9,
+`LIGHTNING_INDEXER` 720, `SILU_MUL` and `SIGMOID_MUL` 45 each, `GATED_DELTA_NET` 94). The
+node move of 69 has no test of its own; its evidence is the identical output above.
+
+Measured **as a whole** on one P100 with an IQ4_XS file at ctx 262,144 and q4_0 KV,
+same binary, against the same options with every variable above unset. The
+right-hand arm has all of them on, and also changes four existing
+settings: `LLAMA_MOE_CACHE` 90 → 115, `LLAMA_SCHED_WPF` 1000 → 420,
+`--spec-draft-n-ubatch 1024` and `--spec-draft-sampling probabilistic`. So these
+are figures for a configuration, not for the patches alone:
+
+| | off | on |
+|---|---:|---:|
+| MTP, 40k, per draft-verify pass | 32.20 ms | **26.18 ms** |
+| MTP, 210k, per draft-verify pass | 35.20 ms | **27.76 ms** |
+| no MTP, 40k, per token | 22.95 ms | **20.40 ms** |
+| no MTP, 210k, per token | 24.27 ms | **21.06 ms** |
+| VRAM with MTP | 14,608 MiB | 15,310 MiB |
+
+That is one pair of runs of six generations each; three interleaved pairs on a
+busier host gave −20 to −25% with MTP and −11 to −15% without. The
+78-question long-context benchmark scores 77/78 in both arms, with the same question
+missed.
+
+What each part is worth inside that configuration, from switching it off for
+16 passes at a time in one server (ms per pass, median of paired blocks):
+
+| Switched off | 40k | 210k |
+|---|---:|---:|
+| 63, 64 and 65 | 0.91 | 1.09 |
+| 66 | 0.89 | 0.81 |
+| 67 | 0.29 | 1.72 |
+| 68 and 69 | 0.61 | 0.51 |
+| 70 | 0.81 | 0.92 |
+| 71 | 0.67 | 0.61 |
+| 72 | 0.89 | 0.77 |
+| 115 → 90 slots | 0.80 | 0.76 |
+
+They do not add up: 72 and the extra slots both shorten the CPU experts, and without
+either of them a pass takes 2.2–2.5 ms longer. The interleaved pairs and this table were
+measured with one more bit-identical change on, which was worth 0.00–0.07 ms per pass and
+is not included here.
+
+With the variables unset, Muse-Glimmer 1.5 30B and Qwen3.8-Flash-Next give the same
+output with and without 63–74, at the same speed within this protocol's spread. Everything was
+built and run for sm_60 only; 67–69, 72 and 73 are not gated to it and have not been
+measured elsewhere.
+
+### 63 · `mmvq-q8-staged-sm60` — `sm_60`
+
+A q8_0 block is 34 bytes and only 2-byte aligned, so `mul_mat_vec_q` reads each
+weight int in two loads. This kernel first copies whole rows into shared memory with
+16-byte loads. The mapping of threads to weights, the partial sums and the
+reduction order are those of `mul_mat_vec_q`, so the result is **bit-identical**. It
+takes K = 2048 with 4,096 rows or more (the LM head) and K = 8192, with 1 or 2
+columns. The LM head goes from 1,318 to 909 µs for one column on its own.
+Smaller K = 2048 tensors (the shared experts) were faster on their own but not
+inside the graph, so they are left out.
+**Off by default**: `GGML_CUDA_Q8_STAGED_LONG=1`.
+
+### 64 · `mmvq-q8-staged-short-sm60` — `sm_60`
+
+The kernel of 63 for K = 256, one warp per block of four rows: the hyper-connection
+up projection, 8.4 → 7.2 µs for one column and 11.6 → 8.0 for two.
+**Bit-identical. Off by default**: `GGML_CUDA_Q8_STAGED_SHORT=1`.
+
+### 65 · `fuse-scale-silu-q8-1-sm60` — `sm_60`
+
+`SCALE -> SILU -> MUL_MAT(Q8_0)` in front of a short row (K ≤ 512, 1 or 2
+columns): the kernel that computes the SILU quantizes it straight into the
+activation cache of 10, and neither intermediate is written. One launch fewer per
+hyper-connection, 80 per graph. The values are those of the three steps in turn:
+**bit-identical. Off by default**: `GGML_CUDA_FUSE_SILU_Q8_1=1`.
+
+### 66 · `mmvq-q5k-staged-sm60` — `sm_60`
+
+Q5_K with K = 2048, 4,096 rows or more and 1 or 2 columns, which is the merged
+input projection of the gated delta-net layers. The weights are staged as in 63, the
+scales and mins are unpacked once per four threads instead of in every thread,
+and the integer-to-float conversions, which run at a quarter rate on this card, become
+additions. **Bit-identical** to `mul_mat_vec_q`. At 2048 × 12288 one column takes
+42 µs instead of 62, two take 53 instead of 81.
+**Off by default**: `GGML_CUDA_Q5K_STAGED=1`.
+
+### 67 · `lightning-indexer-share-keys` — `CUDA`
+
+Below 8 tokens `LIGHTNING_INDEXER` runs the vector kernel, which dequantizes every
+key again for each token. This dequantizes it once and scores two tokens per block
+against it, and reduces 32 lane sums together, halving the values per lane at each
+step, instead of one at a time. The additions are the same in the same tree, so it is
+**bit-identical**; the tile kernel used from 8 tokens on is not, which is why that was
+not extended downwards. With 52,000 q4_0 keys: one token 104 → 40 µs, two 198 → 56.
+The gain grows with the context. It takes 128-dimensional keys with 4 heads.
+**Off by default**: `GGML_CUDA_INDEXER_SHARE_KEYS=1`.
+
+### 68 · `fuse-unary-mul-slices` — `CUDA`
+
+The `UNARY` + `MUL` fusion wants contiguous rows. When the output gate of a recurrent
+layer is a part of the rows of a merged matmul, it is strided between tokens, so
+with two or more tokens the fusion stopped. This accepts operands whose
+`[ne0, ne1]` slices are contiguous. **Bit-identical. Off by default**:
+`GGML_CUDA_FUSE_UNARY_MUL_SLICES=1`.
+
+### 69 · `fuse-gdn-pending-rows` — `CUDA (delta-net)`
+
+A gated delta-net graph with rollback replay copies three pending rows per layer with
+`GET_ROWS`. The conv-history kernel of 54 copies them along the way, and the
+three nodes launch nothing, 90 launches fewer per graph on this model. The graph
+optimizer first moves them behind the `SILU`; the fusion is not taken when anything in
+between touches the memory involved. One sequence only. **Bit-identical.
+Off by default**: `GGML_CUDA_FUSE_GDN_PENDING_ROWS=1`. It does nothing with
+`GGML_CUDA_DISABLE_FUSE_SSM_CONV_STATE=1`.
+
+### 70 · `mtp-merge-catchup` — `host`
+
+After each verify batch the MTP draft context evaluates that batch again to catch up:
+the first token repeats what `draft()` just computed, and the second is thrown away
+when the draft is rejected. With this, the first stays in the draft context's memory
+and the second is held back and decoded together with the next sampled token, if it
+was accepted. One MTP graph per pass instead of two. Held tokens are decoded before a
+prompt, at the end of a generation and before a context shift, so saved slots see a
+complete state. It needs a single MTP head, `--spec-draft-n-max 1`, one
+sequence and the target's hidden states on the device, and otherwise stays off.
+
+Output is **not bit-identical** with the expert cache on, because the cache's history
+moves with the pass boundaries; with `LLAMA_MOE_CACHE=0` temperature-0 output was the
+same. The accept rate did not change. **Off by default**: `LLAMA_MTP_MERGE_CATCHUP=1`.
+Context shift was not tried.
+
+### 71 · `qwen4exp-mtp-draft-vocab` — `model`
+
+Lets 15's reduced draft head work on the `qwen4exp` MTP graph. An 80,000-token
+subset took the draft from 2.32 to 1.48 ms of GPU time for 168 MiB. How
+much acceptance that costs depends on the coverage of the list, see 15;
+**no list is included here**, and one only fits the tokenizer it was made for, so set the
+variable per model. It also stops 15 from crashing at load when the LM head sits in a
+CPU buffer that cannot be read back (repack, AMX): that case now falls back to the
+full head with a warning. **Off by default**, with 15's `LLAMA_MTP_DRAFT_VOCAB`.
+
+### 72 · `cpu-fuse-moe-miss` — `host`
+
+The experts that miss the cache are a four-node CPU graph: up, gate, SWIGLU, down.
+With zero to three misses per layer, most of its time is waking threads and
+waiting at barriers. This runs the four nodes in one OpenMP region without
+barriers between them, with the threads taking chunks from one counter, and returns
+without waking anyone when nothing missed. The dot products, the quantization and the
+SWIGLU are the existing functions, so it is **bit-identical**. A layer without a miss
+goes from 65 to 4 µs, one with a miss from 126 to 80. It takes graphs of exactly
+these four nodes with up to 4 tokens, in an OpenMP build, without repacked weights
+or NUMA. **Off by default**: `GGML_CPU_FUSE_MOE_MISS=1`.
+
+### 73 · `moe-cache-upload-threads` — `model`
+
+46 refills its slots with one blocking copy per tensor out of pageable memory. This
+lets `n` threads (at most 16) copy the slices into pinned chunks and queue them on a
+stream of their own, with one synchronization at the end: 0.29 → 0.19 ms
+per expert with four threads. Most refills follow a prompt, so what it
+shortens is the time to the first token, by about 60 ms after a prompt of 768 tokens
+or more; the time per pass did not change measurably. **Bit-identical.** Each thread
+pins at least 8 MiB. CUDA and HIP only, since it queues on one backend from several threads,
+and HIP was not tried; elsewhere it warns and keeps the old path.
+**Off by default**: `LLAMA_MOE_CACHE_UPLOAD_THREADS=4`.
+
+### 74 · `moe-cache-cold-refresh` — `model`
+
+After a start with a short prompt the expert cache stays empty until the first
+`LLAMA_MOE_CACHE_INTERVAL` passes. With `LLAMA_MOE_CACHE_COLD=<n>` it refreshes at
+4, 8, 16, … passes until `n` have been recorded. With 128, the first 256
+tokens after a start took 45–46 ms per pass instead of 64–75; later requests are not
+affected. Output is **not bit-identical**, since experts move to the GPU earlier.
+**Off by default.**

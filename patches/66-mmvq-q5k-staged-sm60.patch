@@ -1,0 +1,270 @@
+Q5_K matvec with staged 16-byte weight loads for K = 2048 (sm_60).
+Off by default: GGML_CUDA_Q5K_STAGED=1.
+
+The staged load is the one of 63, adapted from
+https://github.com/Mrinohk/qwen36-p100-patches, patch 0010
+(commit 49fb2a3f3 there, published in acf74cc2c), under the MIT license below.
+The Q5_K unpacking and the reduction are separate code.
+
+Copyright (c) 2026 Mrinohk
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+diff --git a/ggml/src/ggml-cuda/mmvq-q5k-sm60.cu b/ggml/src/ggml-cuda/mmvq-q5k-sm60.cu
+new file mode 100644
+index 000000000..ddfe6e4bd
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmvq-q5k-sm60.cu
+@@ -0,0 +1,199 @@
++#include "mmvq-q5k-sm60.cuh"
++#include "vecdotq.cuh"
++
++// Bit-identical to mul_mat_vec_q: the thread -> weights mapping, the rounding steps and the reduction order must stay the same.
++// Products that are moved (activation sum times its scale, 6-bit scale times integer dot) fit in 24 bits, so they are exact.
++
++static constexpr int   q5k_sumi_bias   = 0x4B400000; // bits of 1.5*2^23, so a small int added on top reads as a float
++static constexpr float q5k_sumi_bias_f = 12582912.0f;
++
++static __device__ __forceinline__ float q5k_u8_to_float(const uint32_t x) {
++    return __int_as_float(0x4B000000 | (x & 0xff)) - 8388608.0f;
++}
++
++// moves bits off, off + 1 of every byte to bits 3, 4
++static __device__ __forceinline__ uint32_t q5k_align_high_bits(const uint32_t h, const uint32_t off) {
++#if __CUDA_ARCH__ >= 600 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    uint32_t r;
++    asm("shf.l.wrap.b32 %0, %1, %1, %2;" : "=r"(r) : "r"(h), "r"(3 - off));
++    return r;
++#else
++    return (h >> off) << 3;
++#endif
++}
++
++template <int ncols_dst>
++__launch_bounds__(4*WARP_SIZE, 1)
++static __global__ void mul_mat_vec_q5_K_staged(
++        const char * __restrict__ vx, const block_q8_1 * __restrict__ y, float * __restrict__ dst,
++        const int stride_col_y, const int stride_col_dst) {
++    constexpr int rows      = 8;
++    constexpr int nwarps    = 4;
++    constexpr int nthreads  = nwarps*WARP_SIZE;
++    constexpr int nblocks   = 2048/QK_K;
++    constexpr int block_vec = sizeof(block_q5_K)/16;
++    constexpr int row_vec   = nblocks*block_vec;
++    constexpr int tot       = rows*row_vec;
++    constexpr int per       = (tot + nthreads - 1)/nthreads;
++    static_assert(sizeof(block_q5_K) % 16 == 0, "blocks must be whole uint4");
++
++    __shared__ uint4  sm[tot];
++    __shared__ float4 scales[rows*nblocks*4]; // two scales, two mins per pair of 32-weight sub-blocks
++
++    const uint32_t tid = WARP_SIZE*threadIdx.y + threadIdx.x;
++    const uint32_t kb  = tid/16;
++    const uint32_t sb  = (tid/4) % 4;
++    const uint32_t c   = tid % 4;
++    const uint32_t off = 2*sb;
++
++    {
++        const uint4 * src = (const uint4 *) (vx + (size_t) (blockIdx.x*(uint32_t) (tot*sizeof(uint4))) + tid*sizeof(uint4));
++        uint4 g[per];
++#pragma unroll
++        for (int l = 0; l < per; ++l) {
++            if (tid + nthreads*l < tot) {
++                g[l] = __ldg(src + nthreads*l);
++            }
++        }
++#pragma unroll
++        for (int l = 0; l < per; ++l) {
++            if (tid + nthreads*l < tot) {
++                sm[tid + nthreads*l] = g[l];
++            }
++        }
++    }
++
++    int   u[ncols_dst][2][2];
++    float d8[ncols_dst][2];
++    float sum8[ncols_dst][2];
++#pragma unroll
++    for (int j = 0; j < ncols_dst; ++j) {
++        const block_q8_1 * yb = y + j*stride_col_y + (8*kb + off);
++#pragma unroll
++        for (int i = 0; i < 2; ++i) {
++            u[j][i][0] = get_int_b4(yb[i].qs, c);
++            u[j][i][1] = get_int_b4(yb[i].qs, c + 4);
++            d8[j][i]   = __half2float(__low2half(yb[i].ds));
++
++            const int s = ggml_cuda_dp4a(0x01010101, u[j][i][0], ggml_cuda_dp4a(0x01010101, u[j][i][1], q5k_sumi_bias));
++            sum8[j][i] = __fmul_rn(d8[j][i], __int_as_float(s) - q5k_sumi_bias_f);
++        }
++    }
++    __syncthreads();
++
++#pragma unroll
++    for (int l = 0; l < rows/4; ++l) {
++        const uint32_t r  = c + 4*l;
++        const uint4    h  = sm[r*row_vec + kb*block_vec];
++        const uint32_t s0 = h.y >> (16*(sb & 1));
++        const uint32_t s2 = h.z >> (16*(sb & 1));
++        const uint32_t s4 = h.w >> (16*(sb & 1));
++        const uint32_t sc = sb >= 2 ? (( s4       & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) : (s0 & 0x3f3f);
++        const uint32_t mn = sb >= 2 ? (((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) : (s2 & 0x3f3f);
++        scales[(r*nblocks + kb)*4 + sb] = make_float4(
++            q5k_u8_to_float(sc), q5k_u8_to_float(sc >> 8), q5k_u8_to_float(mn), q5k_u8_to_float(mn >> 8));
++    }
++    __syncthreads();
++
++    float tmp[ncols_dst][rows];
++    const uint4    * bx = sm + kb*block_vec;
++    const uint32_t * qh = (const uint32_t *) (bx + 1) + c;
++    const uint32_t * ql = (const uint32_t *) (bx + 3 + off) + c;
++#pragma unroll
++    for (int r = 0; r < rows; ++r) {
++        const float4 s  = scales[(r*nblocks + kb)*4 + sb];
++        const float2 dm = __half22float2(*(const half2 *) (bx + r*row_vec));
++        int v[2][2];
++#pragma unroll
++        for (int k = 0; k < 2; ++k) {
++            const uint32_t q  = ql[4*(r*row_vec + k)];
++            const uint32_t h1 = q5k_align_high_bits(qh[4*(r*row_vec + k)], off);
++            const uint32_t h0 = h1 + h1;
++            v[0][k] = ( q       & 0x0F0F0F0F) | (h0 & 0x10101010);
++            v[1][k] = ((q >> 4) & 0x0F0F0F0F) | (h1 & 0x10101010);
++        }
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++            const int   s0   = ggml_cuda_dp4a(v[0][1], u[j][0][1], ggml_cuda_dp4a(v[0][0], u[j][0][0], q5k_sumi_bias));
++            const int   s1   = ggml_cuda_dp4a(v[1][1], u[j][1][1], ggml_cuda_dp4a(v[1][0], u[j][1][0], q5k_sumi_bias));
++            const float dot0 = __int_as_float(s0) - q5k_sumi_bias_f;
++            const float dot1 = __int_as_float(s1) - q5k_sumi_bias_f;
++            const float sumf_d = __fmaf_rn(d8[j][1], __fmul_rn(dot1, s.y), __fmul_rn(d8[j][0], __fmul_rn(dot0, s.x)));
++            const float sumf_m = __fmaf_rn(sum8[j][1], s.w, __fmul_rn(sum8[j][0], s.z));
++            tmp[j][r] = __fmaf_rn(sumf_d, dm.x, -__fmul_rn(sumf_m, dm.y));
++        }
++    }
++
++    __shared__ float tmp_shared[nwarps - 1][ncols_dst][rows][WARP_SIZE];
++    if (threadIdx.y > 0) {
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++#pragma unroll
++            for (int r = 0; r < rows; ++r) {
++                tmp_shared[threadIdx.y - 1][j][r][threadIdx.x] = tmp[j][r];
++            }
++        }
++    }
++    __syncthreads();
++    if (threadIdx.y > 0) {
++        return;
++    }
++
++#pragma unroll
++    for (int j = 0; j < ncols_dst; ++j) {
++#pragma unroll
++        for (int r = 0; r < rows; ++r) {
++#pragma unroll
++            for (int l = 0; l < nwarps - 1; ++l) {
++                tmp[j][r] = __fadd_rn(tmp[j][r], tmp_shared[l][j][r][threadIdx.x]);
++            }
++        }
++        // same additions as warp_reduce_sum per row, but each half of the lanes carries half of the rows
++#pragma unroll
++        for (int n = rows/2, w = WARP_SIZE/2; n > 0; n /= 2, w /= 2) {
++            const bool upper = threadIdx.x & w;
++#pragma unroll
++            for (int r = 0; r < n; ++r) {
++                const float keep = upper ? tmp[j][r + n] : tmp[j][r];
++                const float send = upper ? tmp[j][r]     : tmp[j][r + n];
++                tmp[j][r] = __fadd_rn(keep, ggml_cuda_shfl_xor(send, w, WARP_SIZE));
++            }
++        }
++        constexpr int lanes_per_row = WARP_SIZE/rows;
++#pragma unroll
++        for (int w = lanes_per_row/2; w > 0; w /= 2) {
++            tmp[j][0] = __fadd_rn(tmp[j][0], ggml_cuda_shfl_xor(tmp[j][0], w, WARP_SIZE));
++        }
++        if (threadIdx.x % lanes_per_row == 0) {
++            dst[j*stride_col_dst + rows*blockIdx.x + threadIdx.x/lanes_per_row] = tmp[j][0];
++        }
++    }
++}
++
++bool ggml_cuda_mmvq_q5k_sm60(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const char * src1_q8_1,
++        const int stride_col_y, ggml_tensor * dst) {
++    static const bool enabled = getenv("GGML_CUDA_Q5K_STAGED") && atoi(getenv("GGML_CUDA_Q5K_STAGED"));
++    if (!enabled || src0->type != GGML_TYPE_Q5_K || ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_PASCAL) {
++        return false;
++    }
++    const int64_t ne01      = src0->ne[1];
++    const int     ncols_dst = src1->ne[1];
++    if (src0->ne[0] != 2048 || ne01 % 8 != 0 || ne01 < 4096 || ggml_nbytes(src0) > UINT32_MAX || ggml_nrows(src0) != ne01 ||
++            ncols_dst > 2 || ggml_nrows(src1) != ncols_dst || !ggml_is_contiguous(src0) || ((uintptr_t) src0->data) % 16 != 0) {
++        return false;
++    }
++
++    const dim3 grid(ne01/8);
++    const dim3 block(WARP_SIZE, 4);
++    const int  stride_col_dst = dst->nb[1]/sizeof(float);
++    if (ncols_dst == 1) {
++        mul_mat_vec_q5_K_staged<1><<<grid, block, 0, ctx.stream()>>>(
++            (const char *) src0->data, (const block_q8_1 *) src1_q8_1, (float *) dst->data, stride_col_y, stride_col_dst);
++    } else {
++        mul_mat_vec_q5_K_staged<2><<<grid, block, 0, ctx.stream()>>>(
++            (const char *) src0->data, (const block_q8_1 *) src1_q8_1, (float *) dst->data, stride_col_y, stride_col_dst);
++    }
++    CUDA_CHECK(cudaGetLastError());
++    return true;
++}
+diff --git a/ggml/src/ggml-cuda/mmvq-q5k-sm60.cuh b/ggml/src/ggml-cuda/mmvq-q5k-sm60.cuh
+new file mode 100644
+index 000000000..e69d21e63
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmvq-q5k-sm60.cuh
+@@ -0,0 +1,9 @@
++#pragma once
++
++#include "common.cuh"
++
++// Q5_K matvec for sm_60, K = 2048, 4096 rows or more, 1-2 columns, bit-identical to mul_mat_vec_q.
++// Enabled by GGML_CUDA_Q5K_STAGED=1. Returns false without launching anything when the shape does not qualify.
++bool ggml_cuda_mmvq_q5k_sm60(
++    ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const char * src1_q8_1,
++    int stride_col_y, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 5382cfcff..ec54b322f 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1,6 +1,7 @@
+ #include "mmvq.cuh"
+ #include "mmvq-f16-sm60.cuh"
+ #include "mmvq-q8-sm60.cuh"
++#include "mmvq-q5k-sm60.cuh"
+ #include "quantize.cuh"
+ #include "unary.cuh"
+ #include "vecdotq.cuh"
+@@ -1917,6 +1918,9 @@ void ggml_cuda_mul_mat_vec_q(
+     if (!ids && !fusion && ggml_cuda_mmvq_q8_sm60(ctx, src0, src1, src1_q8_1_d, s11, dst)) {
+         return;
+     }
++    if (!ids && !fusion && ggml_cuda_mmvq_q5k_sm60(ctx, src0, src1, src1_q8_1_d, s11, dst)) {
++        return;
++    }
+ 
+     mul_mat_vec_q_switch_type(
+         src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, ne00,

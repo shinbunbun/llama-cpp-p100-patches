@@ -1,0 +1,60 @@
+The staged Q8_0 matvec of 63 for short rows, one warp per four rows (sm_60).
+Off by default: GGML_CUDA_Q8_STAGED_SHORT=1.
+
+Short-row and few-row layouts for Q8_0 on this card were studied in
+https://github.com/Kmic-68/llama.cpp, branch p100-moe (MIT), commits 378988500
+and fc6c0fad2. The lines added here are separate code; the staged load they
+call is the one of 63, with its source and notice.
+
+diff --git a/ggml/src/ggml-cuda/mmvq-q8-sm60.cu b/ggml/src/ggml-cuda/mmvq-q8-sm60.cu
+index 82985f58b..151159e95 100644
+--- a/ggml/src/ggml-cuda/mmvq-q8-sm60.cu
++++ b/ggml/src/ggml-cuda/mmvq-q8-sm60.cu
+@@ -152,8 +152,9 @@ static void launch_q8_0_staged(
+ bool ggml_cuda_mmvq_q8_sm60(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const char * src1_q8_1,
+         const int stride_col_y, ggml_tensor * dst) {
+-    static const bool long_rows = getenv("GGML_CUDA_Q8_STAGED_LONG")  && atoi(getenv("GGML_CUDA_Q8_STAGED_LONG"));
+-    if (!long_rows || src0->type != GGML_TYPE_Q8_0) {
++    static const bool long_rows  = getenv("GGML_CUDA_Q8_STAGED_LONG")  && atoi(getenv("GGML_CUDA_Q8_STAGED_LONG"));
++    static const bool short_rows = getenv("GGML_CUDA_Q8_STAGED_SHORT") && atoi(getenv("GGML_CUDA_Q8_STAGED_SHORT"));
++    if ((!long_rows && !short_rows) || src0->type != GGML_TYPE_Q8_0) {
+         return false;
+     }
+     if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_PASCAL) {
+@@ -167,14 +168,20 @@ bool ggml_cuda_mmvq_q8_sm60(
+     }
+ 
+     switch (src0->ne[0]) {
++        case 256:
++            if (short_rows && ne01 % 4 == 0) {
++                launch_q8_0_staged<1, 4,   8>(src0, src1_q8_1, stride_col_y, ncols_dst, dst, ctx.stream());
++                return true;
++            }
++            break;
+         case 2048:
+-            if (ne01 % 4 == 0 && ne01 >= 4096) {
++            if (long_rows && ne01 % 4 == 0 && ne01 >= 4096) {
+                 launch_q8_0_staged<4, 4,  64>(src0, src1_q8_1, stride_col_y, ncols_dst, dst, ctx.stream());
+                 return true;
+             }
+             break;
+         case 8192:
+-            if (ne01 % 2 == 0) {
++            if (long_rows && ne01 % 2 == 0) {
+                 launch_q8_0_staged<4, 2, 256>(src0, src1_q8_1, stride_col_y, ncols_dst, dst, ctx.stream());
+                 return true;
+             }
+diff --git a/ggml/src/ggml-cuda/mmvq-q8-sm60.cuh b/ggml/src/ggml-cuda/mmvq-q8-sm60.cuh
+index 3f997a913..006833085 100644
+--- a/ggml/src/ggml-cuda/mmvq-q8-sm60.cuh
++++ b/ggml/src/ggml-cuda/mmvq-q8-sm60.cuh
+@@ -3,7 +3,7 @@
+ #include "common.cuh"
+ 
+ // Q8_0 matvec with staged 16-byte weight loads for sm_60, 1-2 columns, bit-identical to mul_mat_vec_q.
+-// K = 2048 (4096 rows or more) and 8192: GGML_CUDA_Q8_STAGED_LONG=1.
++// K = 2048 (4096 rows or more) and 8192: GGML_CUDA_Q8_STAGED_LONG=1. K = 256: GGML_CUDA_Q8_STAGED_SHORT=1.
+ // Returns false without launching anything when the shape does not qualify.
+ bool ggml_cuda_mmvq_q8_sm60(
+     ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const char * src1_q8_1,

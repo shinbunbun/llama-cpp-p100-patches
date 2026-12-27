@@ -1,0 +1,256 @@
+Q8_0 matvec with staged 16-byte weight loads for long rows (sm_60).
+Off by default: GGML_CUDA_Q8_STAGED_LONG=1.
+
+The staged load, which reads whole rows into shared memory with 16-byte loads,
+is adapted from https://github.com/Mrinohk/qwen36-p100-patches, patch 0010
+(commit 49fb2a3f3 there, published in acf74cc2c), under the MIT license below.
+The dot products and the reduction are separate code.
+
+Copyright (c) 2026 Mrinohk
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+diff --git a/ggml/src/ggml-cuda/mmvq-q8-sm60.cu b/ggml/src/ggml-cuda/mmvq-q8-sm60.cu
+new file mode 100644
+index 000000000..82985f58b
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmvq-q8-sm60.cu
+@@ -0,0 +1,184 @@
++#include "mmvq-q8-sm60.cuh"
++#include "quantize.cuh"
++#include "vecdotq.cuh"
++
++// Bit-identical to mul_mat_vec_q: the thread -> weights mapping, the partial sums and the reduction order must stay the same.
++
++static constexpr int   q8_sumi_bias   = 0x4B400000; // bits of 1.5*2^23, so a small int added on top reads as a float
++static constexpr float q8_sumi_bias_f = 12582912.0f;
++
++static __device__ __forceinline__ int q8_dot4_u16(const uint32_t x_lo, const uint32_t x_hi, const int y, int acc) {
++#if __CUDA_ARCH__ >= 600 && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    asm("vmad.s32.s32.s32 %0, %1.b0, %3.b0, %0;\n\t"
++        "vmad.s32.s32.s32 %0, %1.b1, %3.b1, %0;\n\t"
++        "vmad.s32.s32.s32 %0, %2.b0, %3.b2, %0;\n\t"
++        "vmad.s32.s32.s32 %0, %2.b1, %3.b3, %0;"
++        : "+r"(acc) : "r"(x_lo), "r"(x_hi), "r"(y));
++    return acc;
++#else
++    return ggml_cuda_dp4a((int) (x_lo | (x_hi << 16)), y, acc);
++#endif
++}
++
++template <int ncols_dst, int nwarps, int rows, int nblocks>
++__launch_bounds__(nwarps*WARP_SIZE, 1)
++static __global__ void mul_mat_vec_q8_0_staged(
++        const char * __restrict__ vx, const block_q8_1 * __restrict__ y, float * __restrict__ dst,
++        const int stride_col_y, const int stride_col_dst) {
++    constexpr int vdr      = VDR_Q8_0_Q8_1_MMVQ;
++    constexpr int nthreads = nwarps*WARP_SIZE;
++    constexpr int row_vec  = nblocks*(int) sizeof(block_q8_0)/16;
++    constexpr int tot      = rows*row_vec;
++    constexpr int per      = (tot + nthreads - 1)/nthreads;
++    static_assert(nblocks*sizeof(block_q8_0) % 16 == 0, "rows must be whole uint4");
++    static_assert(nblocks % (nthreads/4) == 0, "every thread must have the same number of partial products");
++    static_assert(QI8_0/vdr == 4, "4 threads per q8_0 block");
++
++    __shared__ uint4 sm[tot];
++
++    const int tid = WARP_SIZE*threadIdx.y + threadIdx.x;
++    const int kqs = vdr*(tid % 4);
++
++    {
++        const uint4 * src = (const uint4 *) vx + (size_t) blockIdx.x*tot;
++        uint4 g[per];
++#pragma unroll
++        for (int l = 0; l < per; ++l) {
++            const int idx = tid + nthreads*l;
++            if (idx < tot) {
++                g[l] = __ldg(src + idx);
++            }
++        }
++#pragma unroll
++        for (int l = 0; l < per; ++l) {
++            const int idx = tid + nthreads*l;
++            if (idx < tot) {
++                sm[idx] = g[l];
++            }
++        }
++    }
++    __syncthreads();
++
++    float tmp[ncols_dst][rows] = {{0.0f}};
++#pragma unroll
++    for (int it = 0; it < nblocks*4/nthreads; ++it) {
++        const int kb = tid/4 + it*(nthreads/4);
++        int   u[ncols_dst][vdr];
++        float dy[ncols_dst];
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++            const block_q8_1 & yb = y[j*stride_col_y + kb];
++#pragma unroll
++            for (int l = 0; l < vdr; ++l) {
++                u[j][l] = get_int_b4(yb.qs, kqs + l);
++            }
++            dy[j] = __half2float(__low2half(yb.ds));
++        }
++#pragma unroll
++        for (int i = 0; i < rows; ++i) {
++            const uint16_t * bx = (const uint16_t *) (sm + i*row_vec) + kb*(sizeof(block_q8_0)/2);
++            const float dx = __half2float(__ushort_as_half(bx[0]));
++            uint32_t v[2*vdr];
++#pragma unroll
++            for (int l = 0; l < 2*vdr; ++l) {
++                v[l] = bx[1 + 2*kqs + l];
++            }
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                int sumi = q8_sumi_bias;
++#pragma unroll
++                for (int l = 0; l < vdr; ++l) {
++                    sumi = q8_dot4_u16(v[2*l], v[2*l + 1], u[j][l], sumi);
++                }
++                tmp[j][i] = __fmaf_rn(__fmul_rn(dx, dy[j]), __int_as_float(sumi) - q8_sumi_bias_f, tmp[j][i]);
++            }
++        }
++    }
++
++    if constexpr (nwarps > 1) {
++        __shared__ float tmp_shared[nwarps - 1][ncols_dst][rows][WARP_SIZE];
++        if (threadIdx.y > 0) {
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++#pragma unroll
++                for (int i = 0; i < rows; ++i) {
++                    tmp_shared[threadIdx.y - 1][j][i][threadIdx.x] = tmp[j][i];
++                }
++            }
++        }
++        __syncthreads();
++        if (threadIdx.y > 0) {
++            return;
++        }
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++#pragma unroll
++            for (int i = 0; i < rows; ++i) {
++#pragma unroll
++                for (int l = 0; l < nwarps - 1; ++l) {
++                    tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
++                }
++            }
++        }
++    }
++#pragma unroll
++    for (int j = 0; j < ncols_dst; ++j) {
++#pragma unroll
++        for (int i = 0; i < rows; ++i) {
++            tmp[j][i] = warp_reduce_sum<WARP_SIZE>(tmp[j][i]);
++            if (threadIdx.x == i) {
++                dst[j*stride_col_dst + rows*blockIdx.x + i] = tmp[j][i];
++            }
++        }
++    }
++}
++
++template <int nwarps, int rows, int nblocks>
++static void launch_q8_0_staged(
++        const ggml_tensor * src0, const char * src1_q8_1, const int stride_col_y, const int ncols_dst, ggml_tensor * dst, cudaStream_t stream) {
++    const dim3 grid(src0->ne[1]/rows);
++    const dim3 block(WARP_SIZE, nwarps);
++    const int  stride_col_dst = dst->nb[1]/sizeof(float);
++    if (ncols_dst == 1) {
++        mul_mat_vec_q8_0_staged<1, nwarps, rows, nblocks><<<grid, block, 0, stream>>>(
++            (const char *) src0->data, (const block_q8_1 *) src1_q8_1, (float *) dst->data, stride_col_y, stride_col_dst);
++    } else {
++        mul_mat_vec_q8_0_staged<2, nwarps, rows, nblocks><<<grid, block, 0, stream>>>(
++            (const char *) src0->data, (const block_q8_1 *) src1_q8_1, (float *) dst->data, stride_col_y, stride_col_dst);
++    }
++    CUDA_CHECK(cudaGetLastError());
++}
++
++bool ggml_cuda_mmvq_q8_sm60(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const char * src1_q8_1,
++        const int stride_col_y, ggml_tensor * dst) {
++    static const bool long_rows = getenv("GGML_CUDA_Q8_STAGED_LONG")  && atoi(getenv("GGML_CUDA_Q8_STAGED_LONG"));
++    if (!long_rows || src0->type != GGML_TYPE_Q8_0) {
++        return false;
++    }
++    if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_PASCAL) {
++        return false;
++    }
++    const int64_t ne01      = src0->ne[1];
++    const int     ncols_dst = src1->ne[1];
++    if (ncols_dst > 2 || ggml_nrows(src1) != ncols_dst || ggml_nrows(src0) != ne01 ||
++            !ggml_is_contiguous(src0) || ((uintptr_t) src0->data) % 16 != 0) {
++        return false;
++    }
++
++    switch (src0->ne[0]) {
++        case 2048:
++            if (ne01 % 4 == 0 && ne01 >= 4096) {
++                launch_q8_0_staged<4, 4,  64>(src0, src1_q8_1, stride_col_y, ncols_dst, dst, ctx.stream());
++                return true;
++            }
++            break;
++        case 8192:
++            if (ne01 % 2 == 0) {
++                launch_q8_0_staged<4, 2, 256>(src0, src1_q8_1, stride_col_y, ncols_dst, dst, ctx.stream());
++                return true;
++            }
++            break;
++    }
++    return false;
++}
+diff --git a/ggml/src/ggml-cuda/mmvq-q8-sm60.cuh b/ggml/src/ggml-cuda/mmvq-q8-sm60.cuh
+new file mode 100644
+index 000000000..3f997a913
+--- /dev/null
++++ b/ggml/src/ggml-cuda/mmvq-q8-sm60.cuh
+@@ -0,0 +1,10 @@
++#pragma once
++
++#include "common.cuh"
++
++// Q8_0 matvec with staged 16-byte weight loads for sm_60, 1-2 columns, bit-identical to mul_mat_vec_q.
++// K = 2048 (4096 rows or more) and 8192: GGML_CUDA_Q8_STAGED_LONG=1.
++// Returns false without launching anything when the shape does not qualify.
++bool ggml_cuda_mmvq_q8_sm60(
++    ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const char * src1_q8_1,
++    int stride_col_y, ggml_tensor * dst);
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+index 478843e0d..ba548c02a 100644
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -1,5 +1,6 @@
+ #include "mmvq.cuh"
+ #include "mmvq-f16-sm60.cuh"
++#include "mmvq-q8-sm60.cuh"
+ #include "quantize.cuh"
+ #include "unary.cuh"
+ #include "vecdotq.cuh"
+@@ -1882,6 +1883,10 @@ void ggml_cuda_mul_mat_vec_q(
+ 
+     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
+ 
++    if (!ids && !fusion && ggml_cuda_mmvq_q8_sm60(ctx, src0, src1, src1_q8_1_d, s11, dst)) {
++        return;
++    }
++
+     mul_mat_vec_q_switch_type(
+         src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, ne00,
+         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,

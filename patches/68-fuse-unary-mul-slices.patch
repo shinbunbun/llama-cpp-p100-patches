@@ -1,0 +1,85 @@
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 042d9a308..ab76d709b 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -5222,6 +5222,36 @@ static void ggml_cuda_gather_ssm_conv_state(ggml_cgraph * cgraph, int silu_idx,
+     }
+ }
+ 
++// UNARY -> MUL where the slices [ne0, ne1] of the operands are contiguous but not the tensors: the output gate of a
++// recurrent layer that is a part of the rows of a merged matmul, with more than one token
++static bool ggml_cuda_can_fuse_unary_mul_slices(const ggml_cgraph * cgraph, int i) {
++    static const bool enabled = ggml_cuda_env_flag("GGML_CUDA_FUSE_UNARY_MUL_SLICES");
++    if (!enabled || !ggml_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_MUL })) {
++        return false;
++    }
++
++    const ggml_tensor * unary = cgraph->nodes[i];
++    const ggml_tensor * mul   = cgraph->nodes[i + 1];
++    const ggml_tensor * x     = unary->src[0];
++    const ggml_tensor * other = mul->src[0] == unary ? mul->src[1] : mul->src[0];
++
++    const ggml_unary_op op = ggml_get_unary_op(unary);
++    if (op != GGML_UNARY_OP_SILU && op != GGML_UNARY_OP_SIGMOID) {
++        return false;
++    }
++    if (other == unary || !ggml_are_same_shape(x, other) || !ggml_is_contiguous(mul)) {
++        return false;
++    }
++    for (const ggml_tensor * t : { x, other }) {
++        if (t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float) || !ggml_is_contiguous_to_2(t) || !ggml_is_contiguous_2(t)) {
++            return false;
++        }
++    }
++    // x is dead after the UNARY, so the allocator may have given its memory to the MUL
++    return mul->type == GGML_TYPE_F32 && !ggml_cuda_tensors_overlap(mul, x) &&
++           (!ggml_cuda_tensors_overlap(mul, other) || (mul->data == other->data && ggml_is_contiguous(other)));
++}
++
+ // gated delta net with its inputs (single gate):
+ // RMS_NORM -> SCALE (q), RMS_NORM -> SCALE (k), ADD(alpha, dt) -> SOFTPLUS -> MUL(a) -> RESHAPE (gate), SIGMOID (beta),
+ // GATED_DELTA_NET -> the stores of ggml_cuda_try_gdn_cache_fusion
+@@ -6471,6 +6501,11 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+         return 1;
+     }
+ 
++    if (node->op == GGML_OP_UNARY && ggml_cuda_can_fuse_unary_mul_slices(cgraph, i)) {
++        ggml_cuda_op_unary_mul(*cuda_ctx, node, cgraph->nodes[i + 1]);
++        return 1;
++    }
++
+     if (ggml_cuda_can_fuse(cgraph, i, { GGML_OP_UNARY, GGML_OP_SQR }, { GGML_UNARY_OP_RELU })) {
+         ggml_cuda_op_relu_sqr(*cuda_ctx, node, cgraph->nodes[i + 1]);
+         return 1;
+diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
+index 7021b5f40..bba75290b 100644
+--- a/ggml/src/ggml-cuda/unary.cu
++++ b/ggml/src/ggml-cuda/unary.cu
+@@ -713,9 +713,12 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
+     const ggml_tensor * unary_src = unary_node->src[0];  // input to the unary op
+     const ggml_tensor * other_src = (mul_node->src[0] == unary_node) ? mul_node->src[1] : mul_node->src[0];
+ 
+-    GGML_ASSERT(ggml_is_contiguous_1(unary_src));
++    // without contiguous rows the slices [ne0, ne1] are contiguous (see ggml_cuda_can_fuse_unary_mul_slices)
++    const bool rows = ggml_is_contiguous_1(unary_src) && ggml_is_contiguous_1(other_src);
++
++    GGML_ASSERT(rows || (ggml_is_contiguous_to_2(unary_src) && ggml_is_contiguous_2(unary_src) &&
++                         ggml_is_contiguous_to_2(other_src) && ggml_is_contiguous_2(other_src)));
+     GGML_ASSERT(unary_src->nb[0] == ggml_element_size(unary_src));
+-    GGML_ASSERT(ggml_is_contiguous_1(other_src));
+     GGML_ASSERT(other_src->nb[0] == ggml_element_size(other_src));
+     GGML_ASSERT(ggml_are_same_shape(unary_src, other_src));
+ 
+@@ -726,9 +729,9 @@ static void ggml_cuda_op_unary_mul_impl(ggml_backend_cuda_context & ctx, ggml_te
+     cudaStream_t stream = ctx.stream();
+ 
+     const int64_t k  = ggml_nelements(mul_node);
+-    const int64_t nc = unary_src->ne[0];
+-    const int64_t unary_stride = unary_src->nb[1];
+-    const int64_t other_stride = other_src->nb[1];
++    const int64_t nc = rows ? unary_src->ne[0] : unary_src->ne[0]*unary_src->ne[1];
++    const int64_t unary_stride = unary_src->nb[rows ? 1 : 2];
++    const int64_t other_stride = other_src->nb[rows ? 1 : 2];
+ 
+     if (unary_src->type == GGML_TYPE_F16) {
+         unary_gated_cuda<op>((const half *) unary_src->data, (const half *) other_src->data,
