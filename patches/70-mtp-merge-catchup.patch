@@ -1,5 +1,5 @@
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index db54aef53..bdd42ecc9 100644
+index 6c3536279..2e1654b06 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
 @@ -215,6 +215,12 @@ struct common_speculative_impl {
@@ -15,7 +15,7 @@ index db54aef53..bdd42ecc9 100644
  };
  
  struct common_speculative_impl_draft_simple : public common_speculative_impl {
-@@ -1967,6 +1973,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2009,6 +2015,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
      int32_t n_batch_tgt = 0;
      std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
  
@@ -32,7 +32,7 @@ index db54aef53..bdd42ecc9 100644
      common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
          : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
          , params(params.draft)
-@@ -2054,6 +2070,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2096,6 +2112,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
              }
          }
          SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
@@ -43,7 +43,7 @@ index db54aef53..bdd42ecc9 100644
      }
  
      ~common_speculative_impl_draft_mtp() override {
-@@ -2078,6 +2098,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2120,6 +2140,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          // reset here rather than per round, or two identical requests differ
          common_sampler_reset(smpls[seq_id].get());
  
@@ -53,7 +53,7 @@ index db54aef53..bdd42ecc9 100644
          const int32_t N = (int32_t) prompt.size();
          if (N <= 0) {
              return;
-@@ -2095,6 +2118,72 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2137,6 +2160,72 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          }
      }
  
@@ -126,7 +126,7 @@ index db54aef53..bdd42ecc9 100644
      bool process(const common_batch & batch_in) override {
          if (batch_in.size() <= 0) {
              return true;
-@@ -2106,6 +2195,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2148,6 +2237,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
  
          const int32_t n_tokens = batch_in.size();
  
@@ -143,7 +143,7 @@ index db54aef53..bdd42ecc9 100644
          // remember the first and last batch index for each sequence
          std::fill(i_batch_beg.begin(), i_batch_beg.end(), -1);
          std::fill(i_batch_end.begin(), i_batch_end.end(), -1);
-@@ -2225,6 +2324,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2267,6 +2366,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  // the rows stay on the device until the next target decode, only the pending row comes to the host
                  verify_row0[seq_id] = h_offset;
                  llama_get_embeddings_nextn_rows(ctx_tgt, h_offset + h_rows - 1, 1, pending_h[seq_id].data());
@@ -153,7 +153,7 @@ index db54aef53..bdd42ecc9 100644
                  continue;
              }
  
-@@ -2275,8 +2377,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2317,8 +2419,20 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  common_sampler_reset(smpls[seq_id].get());
              }
  
@@ -175,7 +175,7 @@ index db54aef53..bdd42ecc9 100644
  
              i_last[seq_id] = idx;
  
-@@ -2309,6 +2423,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2351,6 +2465,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                  SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                  break;
              }
@@ -187,7 +187,7 @@ index db54aef53..bdd42ecc9 100644
  
              // rebuild the batch for the next step: the growing-KV paths re-add only the
              // new token (the KV already holds the prefix), while chained heads re-add the
-@@ -2419,6 +2538,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2461,6 +2580,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
          }
  
          const int32_t i_h = std::min<int32_t>(n_accepted, n_rows - 1);
@@ -200,7 +200,7 @@ index db54aef53..bdd42ecc9 100644
          if (dev_rows) {
              // process() already fetched the last row
              if (i_h != n_rows - 1) {
-@@ -2451,6 +2576,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+@@ -2493,6 +2618,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
              return;
          }
          std::memcpy(pending_h[seq_id].data(), data.data(), row_bytes);
@@ -211,7 +211,7 @@ index db54aef53..bdd42ecc9 100644
      }
  };
  
-@@ -3712,6 +3841,34 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
+@@ -3754,6 +3883,34 @@ void common_speculative_set_state(common_speculative * spec, llama_seq_id seq_id
      }
  }
  
@@ -264,10 +264,10 @@ index 949114f35..1125eb6bd 100644
  void common_speculative_print_stats(const common_speculative * spec);
  
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index a9040260c..61ec8f9d9 100644
+index 5fddbbf48..b7fffa93a 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -689,6 +689,8 @@ struct server_slot {
+@@ -704,6 +704,8 @@ struct server_slot {
                  prompt_clear();
              }
  
@@ -276,7 +276,7 @@ index a9040260c..61ec8f9d9 100644
              callback_on_reset(*this);
  
              reset();
-@@ -3785,6 +3787,8 @@ private:
+@@ -3827,6 +3829,8 @@ private:
  
                  SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
  
@@ -285,7 +285,7 @@ index a9040260c..61ec8f9d9 100644
                  slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
                  slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
  
-@@ -3911,7 +3915,9 @@ private:
+@@ -3953,7 +3957,9 @@ private:
                      GGML_ASSERT(ckpt.load_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
                  }
  

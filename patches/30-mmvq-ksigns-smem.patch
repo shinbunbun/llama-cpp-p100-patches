@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 9dab78501..bded94c60 100644
+index fda309c0a..2462f8c01 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -776,6 +776,10 @@ static __global__ void mul_mat_vec_q(
+@@ -804,6 +804,10 @@ static __global__ void mul_mat_vec_q(
      if constexpr (type == GGML_TYPE_IQ3_XXS) {
          iq3xxs_grid_smem_init(tid, blockDim.x*blockDim.y);
      }
@@ -13,7 +13,7 @@ index 9dab78501..bded94c60 100644
  
      const     int row0 = rows_per_cuda_block*blockIdx.x;
      const     int blocks_per_row_x = ncols_x / qk;
-@@ -1064,11 +1068,14 @@ static __global__ void mul_mat_vec_q_moe(
+@@ -1141,11 +1145,14 @@ static __global__ void mul_mat_vec_q_moe(
  
      const uint32_t token_idx   = threadIdx.y;
  
@@ -31,24 +31,15 @@ index 9dab78501..bded94c60 100644
      const int      row0        = c_rows_per_block*blockIdx.x;
      const int      blocks_per_row_x = ncols_x / qk;
 diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
-index deb96c72e..cadd75855 100644
+index cdf11a3b2..014db474c 100644
 --- a/ggml/src/ggml-cuda/vecdotq.cuh
 +++ b/ggml/src/ggml-cuda/vecdotq.cuh
-@@ -1105,6 +1105,49 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
+@@ -1106,6 +1106,40 @@ static __device__ __forceinline__ float vec_dot_q6_K_q8_1(
      return vec_dot_q6_K_q8_1_impl_mmvq(vl, vh, u, scales, bq6_K->d, d8);
  }
  
-+// The per-byte sign masks depend only on the 7 bit field they are unpacked from, so
-+// the whole unpack_ksigns / __vcmpne4 chain can be replaced by one table read.  That
-+// chain is expensive on sm_60 specifically: there is no byte-wise SIMD compare and no
-+// byte-wise SIMD subtract, so __vcmpne4 and __vsub4 are both expanded into several
-+// LOP3/LOP32I, and s*0x01010101 becomes three XMAD.
-+//
-+// Every byte of iq2xxs_grid, iq2xs_grid and iq3xxs_grid is >= 4, so (g ^ 0xff) + 1 per
-+// byte cannot carry into the next byte and a plain 32 bit add replaces __vsub4.
-+//
-+// Same rule as iq3xxs_grid_smem_init(): every kernel that reaches a vec_dot using this
-+// must call ksigns_smem_init() before any early return, because of the __syncthreads().
++// Sign masks for each 7 bit field: sm_60 has no byte-wise compare or subtract, so __vcmpne4 and __vsub4 are slow there.
++// Same rule as for iq3xxs_grid_smem_init(): call ksigns_smem_init() before any early return.
 +static __device__ __forceinline__ uint32_t * ksigns_smem() {
 +    __shared__ uint32_t s_ksigns[256];
 +    return s_ksigns;
@@ -71,8 +62,8 @@ index deb96c72e..cadd75855 100644
 +    __syncthreads();
 +}
 +
-+// unpack_ksigns truncates its argument to 8 bits and recovers the 8th sign from the
-+// parity, in which bit 7 cancels, so only the low 7 bits of v matter here as well.
++// Only the low 7 bits of v matter, as in unpack_ksigns.
++// Every byte of the iq2xxs, iq2xs and iq3xxs grids is >= 4, so negating it as (g ^ 0xff) + 1 cannot carry into the next byte.
 +static __device__ __forceinline__ void apply_ksigns(int & lo, int & hi, const uint32_t v) {
 +    const uint32_t * s_ksigns = ksigns_smem();
 +    const uint32_t mask_l = s_ksigns[(v & 0x7f)];
@@ -84,7 +75,7 @@ index deb96c72e..cadd75855 100644
  #define VDR_IQ2_XXS_Q8_1_MMVQ 2
  #define VDR_IQ2_XXS_Q8_1_MMQ  2
  
-@@ -1121,15 +1164,13 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
+@@ -1122,15 +1156,13 @@ static __device__ __forceinline__ float vec_dot_iq2_xxs_q8_1(
  #pragma unroll
      for (int k0 = 0; k0 < 8; k0 += 2) {
          const uint2 grid_pos = ((const uint2*)iq2xxs_grid)[aux8[k0/2]];
@@ -103,7 +94,7 @@ index deb96c72e..cadd75855 100644
          const int u1 = get_int_b4(bq8_1[iqs/2].qs, k0 + 1);
          sumi = ggml_cuda_dp4a(grid1, u1, sumi);
      }
-@@ -1158,14 +1199,11 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
+@@ -1159,14 +1191,11 @@ static __device__ __forceinline__ float vec_dot_iq2_xs_q8_1(
  #pragma unroll
      for (int l0 = 0; l0 < 8; l0 += 2) {
          const uint2 grid_pos = ((const uint2*)iq2xs_grid)[q2[l0/2] & 0x1FF];
@@ -121,7 +112,7 @@ index deb96c72e..cadd75855 100644
          const int u1 = get_int_b4(bq8_1[iqs/2].qs, l0 + 1);
  
          if (l0 < 4) {
-@@ -1269,17 +1307,11 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
+@@ -1263,17 +1292,11 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
      int sumi = 0;
  #pragma unroll
      for (int l0 = 0; l0 < 8; l0 += 2) {

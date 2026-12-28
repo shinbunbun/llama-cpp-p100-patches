@@ -28,11 +28,13 @@ SOFTWARE.
 
 diff --git a/ggml/src/ggml-cuda/mmvq-q8-sm60.cu b/ggml/src/ggml-cuda/mmvq-q8-sm60.cu
 new file mode 100644
-index 000000000..82985f58b
+index 000000000..6d0fdf99d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmvq-q8-sm60.cu
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,186 @@
 +#include "mmvq-q8-sm60.cuh"
++#include "common-math.cuh"
++#include "common-reduce.cuh"
 +#include "quantize.cuh"
 +#include "vecdotq.cuh"
 +
@@ -169,7 +171,7 @@ index 000000000..82985f58b
 +
 +template <int nwarps, int rows, int nblocks>
 +static void launch_q8_0_staged(
-+        const ggml_tensor * src0, const char * src1_q8_1, const int stride_col_y, const int ncols_dst, ggml_tensor * dst, cudaStream_t stream) {
++        const ggml_tensor * src0, const void * src1_q8_1, const int stride_col_y, const int ncols_dst, ggml_tensor * dst, cudaStream_t stream) {
 +    const dim3 grid(src0->ne[1]/rows);
 +    const dim3 block(WARP_SIZE, nwarps);
 +    const int  stride_col_dst = dst->nb[1]/sizeof(float);
@@ -184,10 +186,10 @@ index 000000000..82985f58b
 +}
 +
 +bool ggml_cuda_mmvq_q8_sm60(
-+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const char * src1_q8_1,
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const void * src1_q8_1,
 +        const int stride_col_y, ggml_tensor * dst) {
 +    static const bool long_rows = getenv("GGML_CUDA_Q8_STAGED_LONG")  && atoi(getenv("GGML_CUDA_Q8_STAGED_LONG"));
-+    if (!long_rows || src0->type != GGML_TYPE_Q8_0) {
++    if (!long_rows || src0->type != GGML_TYPE_Q8_0 || dst->type != GGML_TYPE_F32) {
 +        return false;
 +    }
 +    if (ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_PASCAL) {
@@ -218,32 +220,33 @@ index 000000000..82985f58b
 +}
 diff --git a/ggml/src/ggml-cuda/mmvq-q8-sm60.cuh b/ggml/src/ggml-cuda/mmvq-q8-sm60.cuh
 new file mode 100644
-index 000000000..3f997a913
+index 000000000..6b45909bd
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmvq-q8-sm60.cuh
 @@ -0,0 +1,10 @@
 +#pragma once
 +
-+#include "common.cuh"
++#include "common-context.cuh"
 +
 +// Q8_0 matvec with staged 16-byte weight loads for sm_60, 1-2 columns, bit-identical to mul_mat_vec_q.
 +// K = 2048 (4096 rows or more) and 8192: GGML_CUDA_Q8_STAGED_LONG=1.
 +// Returns false without launching anything when the shape does not qualify.
 +bool ggml_cuda_mmvq_q8_sm60(
-+    ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const char * src1_q8_1,
++    ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const void * src1_q8_1,
 +    int stride_col_y, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 478843e0d..ba548c02a 100644
+index 16c3053d2..09fd041a3 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -1,5 +1,6 @@
+@@ -6,6 +6,7 @@
+ #include "common-math.cuh"
  #include "mmvq.cuh"
  #include "mmvq-f16-sm60.cuh"
 +#include "mmvq-q8-sm60.cuh"
+ #include "convert.cuh"
  #include "quantize.cuh"
- #include "unary.cuh"
- #include "vecdotq.cuh"
-@@ -1882,6 +1883,10 @@ void ggml_cuda_mul_mat_vec_q(
+ #include "fusion.cuh"
+@@ -1930,6 +1931,10 @@ void ggml_cuda_mul_mat_vec_q(
  
      const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
  
@@ -252,5 +255,5 @@ index 478843e0d..ba548c02a 100644
 +    }
 +
      mul_mat_vec_q_switch_type(
-         src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, ne00,
+         src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,
          ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,

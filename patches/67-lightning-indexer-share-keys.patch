@@ -6,10 +6,10 @@ the tile kernel instead, which is not bit-identical to the vector kernel. It was
 read for comparison; no code was taken from it.
 
 diff --git a/ggml/src/ggml-cuda/lightning-indexer.cu b/ggml/src/ggml-cuda/lightning-indexer.cu
-index ff6402e47..545ba1f55 100644
+index cedc08c87..50b52a7c5 100644
 --- a/ggml/src/ggml-cuda/lightning-indexer.cu
 +++ b/ggml/src/ggml-cuda/lightning-indexer.cu
-@@ -4,6 +4,8 @@
+@@ -7,6 +7,8 @@
  #include "convert.cuh"
  #include "mma.cuh"
  
@@ -18,7 +18,7 @@ index ff6402e47..545ba1f55 100644
  // tokens scored per block by the tile kernel
  #define LIGHTNING_INDEXER_TILE_TOKENS 8
  
-@@ -486,9 +488,166 @@ static __global__ void lightning_indexer_kernel_tile(
+@@ -489,9 +491,166 @@ static __global__ void lightning_indexer_kernel_tile(
      }
  }
  
@@ -187,7 +187,7 @@ index ff6402e47..545ba1f55 100644
              <<<grid, block, 0, ctx.stream()>>>(                                             \
              q_d, k_d, w_d, m_d, dst_d,                                                      \
              n_stream, n_batch, n_kv,                                                        \
-@@ -501,6 +660,12 @@ static __global__ void lightning_indexer_kernel_tile(
+@@ -504,6 +663,12 @@ static __global__ void lightning_indexer_kernel_tile(
          );                                                                                  \
      } else
  
@@ -200,7 +200,7 @@ index ff6402e47..545ba1f55 100644
  void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      const ggml_tensor * q = dst->src[0];
      const ggml_tensor * k = dst->src[1];
-@@ -677,6 +842,47 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
+@@ -687,6 +852,49 @@ void ggml_cuda_lightning_indexer(ggml_backend_cuda_context & ctx, ggml_tensor *
          LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_BF16)
          LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_tile, 128, 4, k, GGML_TYPE_F32)
          GGML_ABORT("fatal error");
@@ -226,6 +226,7 @@ index ff6402e47..545ba1f55 100644
 +                LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_Q5_1, 1)
 +                LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_Q8_0, 1)
 +                LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_BF16, 1)
++                LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_F8_E4M3, 1)
 +                LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_F32, 1)
 +                GGML_ABORT("fatal error");
 +            }
@@ -241,6 +242,7 @@ index ff6402e47..545ba1f55 100644
 +                LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_Q5_1, 2)
 +                LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_Q8_0, 2)
 +                LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_BF16, 2)
++                LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_F8_E4M3, 2)
 +                LIGHTNING_INDEXER_CASE(lightning_indexer_kernel_shared, 128, 4, k, GGML_TYPE_F32, 2)
 +                GGML_ABORT("fatal error");
 +            }

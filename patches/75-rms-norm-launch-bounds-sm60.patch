@@ -1,0 +1,24 @@
+diff --git a/ggml/src/ggml-cuda/norm.cu b/ggml/src/ggml-cuda/norm.cu
+index 829d7c1e8..c76573a73 100644
+--- a/ggml/src/ggml-cuda/norm.cu
++++ b/ggml/src/ggml-cuda/norm.cu
+@@ -151,10 +151,18 @@ struct rms_norm_pre_hc {
+     bool          gated;
+ };
+ 
++// 1024 threads need more than the 64K registers of a pre-Volta block with 4 float4 each and the q8_1 rows, unless bounded
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
++#define RMS_NORM_LAUNCH_BOUNDS(block_size) __launch_bounds__(block_size)
++#else
++#define RMS_NORM_LAUNCH_BOUNDS(block_size)
++#endif
++
+ // x and dst are float or nv_bfloat16, mul is float, add is float or the type of x
+ // T_convert block_q8_1: also write dst as q8_1 rows in the MMVQ src1 layout, same bits as quantize_q8_1
+ template <typename T, int block_size, int vpt, bool do_vec, bool do_multiply = false, bool do_add = false, bool do_scale = false, typename T_add = float, typename T_convert = void, bool do_pre_add = false, bool do_pre_hc = false>
+-static __global__ void rms_norm_f32(const T *     x,
++static __global__ void RMS_NORM_LAUNCH_BOUNDS(block_size)
++                       rms_norm_f32(const T *     x,
+                                     T *           dst,
+                                     const int     ncols,
+                                     const int     nchannels,

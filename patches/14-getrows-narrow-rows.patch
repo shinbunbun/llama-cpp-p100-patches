@@ -1,16 +1,14 @@
 diff --git a/ggml/src/ggml-cuda/getrows.cu b/ggml/src/ggml-cuda/getrows.cu
-index 09b7f02b8..08d343a47 100644
+index 519b7f478..002743aeb 100644
 --- a/ggml/src/ggml-cuda/getrows.cu
 +++ b/ggml/src/ggml-cuda/getrows.cu
-@@ -230,6 +230,38 @@ static void get_rows_cuda_kq(
+@@ -233,6 +233,36 @@ static void get_rows_cuda_kq(
          s10, s11, s12/*, s13*/);
  }
  
-+// The general kernel gives each gathered row its own block, which is a poor fit when the rows
-+// are only a few elements wide: a scalar gather over a large index array then launches one
-+// mostly-idle block per gathered row. Flatten (row, element) into a single thread index instead.
-+// Kept to ne00 <= 2 so it can never take work away from the vectorised same-type path, whose
-+// smallest useful width is 4 (f32) / 8 (f16).
++// The general kernel gives each gathered row its own block, which leaves it mostly idle when the rows are narrow.
++// Flatten (row, element) into a single thread index instead. ne00 <= 2 never takes work from the vectorised path,
++// whose smallest width is 4 (f32) / 8 (f16).
 +template<typename src0_t, typename dst_t>
 +static __global__ void k_get_rows_float_narrow(
 +        const src0_t * src0_ptr, const int32_t * src1_ptr, dst_t * dst_ptr,
@@ -41,7 +39,7 @@ index 09b7f02b8..08d343a47 100644
  template<typename src0_t, typename dst_t>
  static void get_rows_cuda_float(
          const src0_t * src0_d, const int32_t * src1_d, dst_t * dst_d,
-@@ -254,6 +286,19 @@ static void get_rows_cuda_float(
+@@ -257,6 +287,19 @@ static void get_rows_cuda_float(
      GGML_ASSERT(ne11 <= std::numeric_limits<uint32_t>::max() / ne12);
      const uint3 ne12_fdv = init_fastdiv_values(ne12);
  

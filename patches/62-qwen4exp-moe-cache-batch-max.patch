@@ -1,8 +1,8 @@
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 87114d396..46d645e12 100644
+index 256aa05d1..cf3aa9dfa 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -628,9 +628,22 @@ static int64_t moe_cache_max_tok() {
+@@ -642,9 +642,22 @@ static int64_t moe_cache_max_tok() {
      return v;
  }
  
@@ -26,7 +26,7 @@ index 87114d396..46d645e12 100644
  }
  
  llama_model_qwen4exp::moe_cache * llama_model_qwen4exp::moe_cache_get() const {
-@@ -773,7 +786,7 @@ public:
+@@ -790,7 +803,7 @@ public:
  
          mc->hist_pending = active;
          // a prefill replaces the context, so let the window re-form quickly afterwards

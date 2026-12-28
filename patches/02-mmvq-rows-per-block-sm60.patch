@@ -1,32 +1,65 @@
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 3549fbe32..c4b38f078 100644
+index e27db826d..9fb8f2ce5 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -650,10 +650,27 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
+@@ -100,6 +100,7 @@ static constexpr __host__ __device__ int get_vdr_mmvq(ggml_type type) {
+ 
+ enum mmvq_parameter_table_id {
+     MMVQ_PARAMETERS_GENERIC = 0,
++    MMVQ_PARAMETERS_PASCAL_NO_DP4A, // NVIDIA without native DP4A: Pascal cc 6.0 and older
+     MMVQ_PARAMETERS_PASCAL_DP4A,
+     MMVQ_PARAMETERS_TURING,
+     MMVQ_PARAMETERS_GCN,
+@@ -133,6 +134,8 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
+     return MMVQ_PARAMETERS_ORIN;
+ #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
+     return MMVQ_PARAMETERS_PASCAL_DP4A;
++#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ < GGML_CUDA_CC_DP4A && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    return MMVQ_PARAMETERS_PASCAL_NO_DP4A;
+ #else
+     return MMVQ_PARAMETERS_GENERIC;
+ #endif
+@@ -169,6 +172,9 @@ static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
+     if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_DP4A && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_VOLTA) {
+         return MMVQ_PARAMETERS_PASCAL_DP4A;
+     }
++    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_DP4A) {
++        return MMVQ_PARAMETERS_PASCAL_NO_DP4A;
++    }
+     return MMVQ_PARAMETERS_GENERIC;
+ }
+ 
+@@ -516,7 +522,7 @@ static constexpr __device__ int get_mmvq_mmid_max_batch_for_device() {
+ }
+ 
+ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_dst, mmvq_parameter_table_id table_id, bool small_k = false, bool halve_iters = false) {
+-    if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
++    if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_NO_DP4A || table_id == MMVQ_PARAMETERS_PASCAL_DP4A) {
+         // Pascal cc 6.1/6.2 decode is bandwidth-bound on small SMs: 2 warps beat 4 for single-token.
+         if (table_id == MMVQ_PARAMETERS_PASCAL_DP4A && ncols_dst == 1) {
+             return 2;
+@@ -697,7 +703,7 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
+                 return 1;
+         }
+     }
+-    if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
++    if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_NO_DP4A || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 || table_id == MMVQ_PARAMETERS_RDNA1) {
+         switch (ncols_dst) {
+             case 1:
+                 if (small_k) {
+@@ -706,10 +712,15 @@ static constexpr __host__ __device__ int calc_rows_per_block(ggml_type type, int
                  if (table_id == MMVQ_PARAMETERS_GB10) {
                      return type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ3_S ? 2 : 1;
                  }
-+                // One output row per block re-reads the q8_1 activation row from L2 once per
-+                // output row.  On pre-Turing NVIDIA (measured on GP100/sm_60) MMVQ is limited by
-+                // those loads, not by DRAM bandwidth (32-34% of peak) or by instruction count,
-+                // so several rows per block pay off.  Decode sweep (9B Q4_0, llama-bench tg32):
-+                // 1 -> 46.9 / 2 -> 54.1 (+15.4%) / 4 -> 57.7 (+23.0%) / 8 -> 57.2 t/s.
-+                // Turing+ / GCN are not measured here and keep the upstream value.
-+                if (table_id == MMVQ_PARAMETERS_GENERIC) {
++                // sm_60 is limited by the repeated q8_1 loads of each block, so more rows per block pay off
++                if (table_id == MMVQ_PARAMETERS_PASCAL_NO_DP4A) {
 +                    return 4;
 +                }
-                 return (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_RDNA1) && mmvq_two_rows_ncols1(type) ? 2 : 1;
+                 return (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_PASCAL_DP4A || table_id == MMVQ_PARAMETERS_RDNA1) && mmvq_two_rows_ncols1(type) ? 2 : 1;
              case 2:
              case 3:
              case 4:
-+                // Same for the speculative-decoding verify batch (ncols_dst = n_draft + 1):
-+                // +3.6% on top of the above.
-+                return table_id == MMVQ_PARAMETERS_GENERIC ? 4 : 2;
-+                // ncols_dst >= 5 keeps the upstream value of 2.  Raising it to 4 there measured
-+                // -0.11% end to end: for the same 247 matmuls the per-launch cost steps
-+                // 16.57 / 21.78 / 25.95 / 27.89 us across widths 2/3/4/5, so 4->5 (+1.94) is a
-+                // smaller step than 3->4 (+4.17) even at half the row reuse -- two rows per block
-+                // is already the right choice at that width.
++                return table_id == MMVQ_PARAMETERS_PASCAL_NO_DP4A ? 4 : 2;
              case 5:
              case 6:
              case 7:

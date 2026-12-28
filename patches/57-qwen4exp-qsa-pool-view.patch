@@ -121,10 +121,10 @@ index b73005c32..0e84bd7b8 100644
      // new_pool_pos (I32 [4*n_new]): M-RoPE position of each new pool's first member, for pooled keys rotated at pooling time
      // pad_real: padding and absent cells address a written cell of the stream instead of the n_kv sentinel row,
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 45b2bafaa..7a94dc671 100644
+index 85dd22389..4533e7fa7 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -1123,6 +1123,13 @@ static bool qwen4exp_qsa_pad() {
+@@ -1144,6 +1144,13 @@ static bool qwen4exp_qsa_pad() {
      return v;
  }
  
@@ -138,16 +138,16 @@ index 45b2bafaa..7a94dc671 100644
  static int64_t qwen4exp_qsa_chunk() {
      static const int64_t v = std::max<int64_t>(1, qwen4exp_env("LLAMA_QSA_CHUNK", 32));
      return v;
-@@ -1175,6 +1182,7 @@ public:
-         res &= n_new             == mctx->get_n_kpool_new();
+@@ -1257,6 +1264,7 @@ public:
+         res &= n_group           == sel_group(params.cparams, params.ubatch);
          // the sparse path gathers from the K/V of one stream
          res &= !sparse || mctx->get_n_stream() == 1;
 +        res &= pool_view == (qwen4exp_qsa_pool_view() && mctx->kpool_reps_strided(params.ubatch));
  
          return res;
      }
-@@ -1199,6 +1207,8 @@ public:
-     uint32_t n_kv  = 0;
+@@ -1302,6 +1310,8 @@ public:
+     uint32_t n_group = 0; // see sel_group
      // sentinels are the n_kv dump row for the dense mask, a real cell masked by sel_mask when sparse
      bool     sparse = false;
 +    // the pooled keys are read in place instead of gathered by pool_cells
@@ -155,15 +155,15 @@ index 45b2bafaa..7a94dc671 100644
  };
  
  llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb) {
-@@ -1233,6 +1243,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
- 
-     inp->sparse = qwen4exp_qsa_sparse_enabled() && cparams.flash_attn && mctx_hyb->get_n_stream() == 1 &&
+@@ -1340,6 +1350,7 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
+     inp->sparse = qwen4exp_qsa_sparse_enabled() && cparams.flash_attn && inp->n_group == 0 &&
+         !cparams.auto_fkvr && !cparams.auto_ftkm && mctx_hyb->get_n_stream() == 1 &&
          (int64_t) inp->n_kv >= 2*(int64_t) inp->n_sel;
 +    inp->pool_view = qwen4exp_qsa_pool_view() && mctx_hyb->kpool_reps_strided(ubatch);
  
      if (inp->sparse) {
          // kpool - 1 wide, the mask has no pool slots and set_input_kpool fills only the tail's 0/-inf
-@@ -1311,8 +1322,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_index(
+@@ -1482,8 +1493,14 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_index(
      // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
      // the older pools come from the rows earlier ubatches wrote
      ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
@@ -179,4 +179,4 @@ index 45b2bafaa..7a94dc671 100644
 +    }
      cb(pooled, "indexer_k", il);
  
-     ggml_tensor * q = build_lora_mm(model.layers[il].index_q_proj, cur);
+     return pooled;

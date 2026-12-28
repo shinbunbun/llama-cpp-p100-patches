@@ -1,23 +1,14 @@
 diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
-index 137cb7430..7128153cf 100644
+index 0ddc6cc4f..66acfb556 100644
 --- a/ggml/src/ggml-cuda/top-k.cu
 +++ b/ggml/src/ggml-cuda/top-k.cu
-@@ -485,6 +485,259 @@ static __global__ void __launch_bounds__(CUDA_TOP_K_BLOCK)
+@@ -472,6 +472,265 @@ static __global__ void __launch_bounds__(CUDA_TOP_K_BLOCK)
      }
  }
  
-+// Radix select for large k.  The full segmented sort the CUB path falls back to is wasted work
-+// when only k of ncols indices are wanted: at ncols = 40544, k = 2051 it costs 133 us against
-+// the 162 KB the row actually occupies.
-+//
-+// Elements are compared as the 64-bit pack (ordered_key << 32) | ~idx, so a plain unsigned
-+// descending order reproduces the stable sort's "key descending, index ascending" exactly, and
-+// every pack in a row is distinct.  The k-th largest pack is therefore resolved to a single
-+// element and no tie handling is left over.
-+//
-+// The output is index-ascending, not value-descending like the sort this replaces.  Consumers that
-+// gather in top_k order see a different permutation, so the env var is the precondition: a gather
-+// built on ascending indices is reproducible, an atomic-order one is not.
++// Radix select for large k. The packs (ordered_key << 32 | ~idx) of a row are distinct, so the k-th largest is a
++// single element and there are no ties to handle. The output is index-ascending, not value-descending like the
++// sort: consumers that gather in top_k order see a different permutation.
 +#define CUDA_TOP_K_SEL_BITS   8
 +#define CUDA_TOP_K_SEL_BINS   (1 << CUDA_TOP_K_SEL_BITS)
 +#define CUDA_TOP_K_SEL_BLOCK  CUDA_TOP_K_SEL_BINS
@@ -213,9 +204,13 @@ index 137cb7430..7128153cf 100644
 +static bool top_k_select_cuda(ggml_cuda_pool & pool, const float * src, int * dst,
 +                              const int ncols, const int nrows, const int k, cudaStream_t stream,
 +                              const int min_ncols = CUDA_TOP_K_MIN_NCOLS) {
-+    static const bool enabled = getenv("GGML_CUDA_TOP_K_SELECT") != nullptr &&
-+                                std::atoi(getenv("GGML_CUDA_TOP_K_SELECT"));
-+    if (!enabled || k < 1 || k >= ncols || ncols < min_ncols || nrows < 1) {
++    static const char * env     = getenv("GGML_CUDA_TOP_K_SELECT");
++    static const bool   enabled = env != nullptr && std::atoi(env);
++    // in place of the radix top-k it is on by default before Turing, where the sparse gather is the
++    // default path and sums K/V in this order
++    const bool use = enabled || (env == nullptr && min_ncols == 1 &&
++            ggml_cuda_info().devices[ggml_cuda_get_device()].cc < GGML_CUDA_CC_TURING);
++    if (!use || k < 1 || k >= ncols || ncols < min_ncols || nrows < 1) {
 +        return false;
 +    }
 +
@@ -233,28 +228,39 @@ index 137cb7430..7128153cf 100644
 +    const int bpr = std::min((ncols + CUDA_TOP_K_SEL_BLOCK - 1) / CUDA_TOP_K_SEL_BLOCK,
 +                             CUDA_TOP_K_SEL_MAXBPR);
 +
-+    ggml_cuda_pool_alloc<top_k_sel_state> states_alloc(pool, nrows);
-+    ggml_cuda_pool_alloc<int>             hist_alloc(pool, (size_t) nrows*bpr*CUDA_TOP_K_SEL_BINS);
++    // chunk the rows to bound the histogram memory, as the radix top-k does
++    const int chunk_nrows = ggml_cuda_chunk_nrows((size_t) bpr*CUDA_TOP_K_SEL_BINS*sizeof(int), nrows);
++
++    ggml_cuda_pool_alloc<top_k_sel_state> states_alloc(pool, chunk_nrows);
++    ggml_cuda_pool_alloc<int>             hist_alloc(pool, (size_t) chunk_nrows*bpr*CUDA_TOP_K_SEL_BINS);
 +
 +    top_k_sel_state * states = states_alloc.get();
 +    int *             hist   = hist_alloc.get();
++    int *             cnt    = hist;   // the histogram buffer is free once the passes are done
 +
-+    k_top_k_sel_init<<<(nrows + 255)/256, 256, 0, stream>>>(states, nrows, k, prefix0, mask0);
-+
-+    const dim3 grid(bpr*nrows);
-+    for (int shift = 64 - CUDA_TOP_K_SEL_BITS; shift >= 0; shift -= CUDA_TOP_K_SEL_BITS) {
-+        if (((mask0 >> shift) & (CUDA_TOP_K_SEL_BINS - 1)) == CUDA_TOP_K_SEL_BINS - 1) {
-+            continue;
-+        }
-+        k_top_k_sel_hist<<<grid, CUDA_TOP_K_SEL_BLOCK, 0, stream>>>(src, states, hist, ncols, bpr, shift);
-+        k_top_k_sel_scan<<<nrows, CUDA_TOP_K_SEL_BLOCK, 0, stream>>>(hist, states, bpr, shift);
-+    }
 +    const int chunk = (ncols + bpr - 1) / bpr;
-+    int * cnt = hist;   // the histogram buffer is free once the passes are done
 +
-+    k_top_k_sel_count<<<grid, CUDA_TOP_K_SEL_BLOCK, 0, stream>>>(src, states, cnt, ncols, chunk, bpr);
-+    k_top_k_sel_base<<<nrows, CUDA_TOP_K_SEL_MAXBPR, 0, stream>>>(cnt, bpr);
-+    k_top_k_sel_write<<<grid, CUDA_TOP_K_SEL_BLOCK, 0, stream>>>(src, dst, states, cnt, ncols, k, chunk, bpr);
++    for (int64_t i = 0; i < nrows; i += chunk_nrows) {
++        const int n = (int) std::min<int64_t>(chunk_nrows, nrows - i);
++
++        k_top_k_sel_init<<<(n + 255)/256, 256, 0, stream>>>(states, n, k, prefix0, mask0);
++
++        const dim3 grid(bpr*n);
++        for (int shift = 64 - CUDA_TOP_K_SEL_BITS; shift >= 0; shift -= CUDA_TOP_K_SEL_BITS) {
++            if (((mask0 >> shift) & (CUDA_TOP_K_SEL_BINS - 1)) == CUDA_TOP_K_SEL_BINS - 1) {
++                continue;
++            }
++            k_top_k_sel_hist<<<grid, CUDA_TOP_K_SEL_BLOCK, 0, stream>>>(src, states, hist, ncols, bpr, shift);
++            k_top_k_sel_scan<<<n, CUDA_TOP_K_SEL_BLOCK, 0, stream>>>(hist, states, bpr, shift);
++        }
++
++        k_top_k_sel_count<<<grid, CUDA_TOP_K_SEL_BLOCK, 0, stream>>>(src, states, cnt, ncols, chunk, bpr);
++        k_top_k_sel_base<<<n, CUDA_TOP_K_SEL_MAXBPR, 0, stream>>>(cnt, bpr);
++        k_top_k_sel_write<<<grid, CUDA_TOP_K_SEL_BLOCK, 0, stream>>>(src, dst, states, cnt, ncols, k, chunk, bpr);
++
++        src += (size_t) ncols*n;
++        dst += (size_t) k*n;
++    }
 +
 +    return true;
 +}
@@ -262,7 +268,7 @@ index 137cb7430..7128153cf 100644
  static bool top_k_partial_cuda(ggml_cuda_pool & pool, const float * src, int * dst,
                                 const int ncols, const int nrows, const int k, cudaStream_t stream) {
      static const bool disable = getenv("GGML_CUDA_DISABLE_TOP_K_PARTIAL") != nullptr &&
-@@ -577,6 +830,10 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -561,6 +820,10 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
          top_k_partial_cuda(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream)) {
          return;
      }
@@ -273,7 +279,7 @@ index 137cb7430..7128153cf 100644
  #endif  // !defined(GGML_USE_HIP) && !defined(CUB_TOP_K_AVAILABLE)
  
      const int device = ggml_cuda_get_device();
-@@ -601,6 +858,12 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -585,6 +848,12 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      }
  
      if (nrows > GGML_CUDA_TOP_K_NROWS_THRESHOLD) {
@@ -286,7 +292,7 @@ index 137cb7430..7128153cf 100644
          top_k_radix_cuda(pool, src0_d, dst_d, ncols, nrows, k, stream);
          return;
      }
-@@ -614,6 +877,12 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -598,6 +867,12 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      if (ncols <= GGML_CUDA_TOP_K_NCOLS_THRESHOLD_ARGSORT) {
          top_k_argsort_cuda(pool, src0_d, dst_d, ncols, nrows, k, true, stream);
      } else {

@@ -1,25 +1,16 @@
 diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
-index 2639a664d..137cb7430 100644
+index 6b2f8e410..0ddc6cc4f 100644
 --- a/ggml/src/ggml-cuda/top-k.cu
 +++ b/ggml/src/ggml-cuda/top-k.cu
-@@ -317,6 +317,241 @@ static void top_k_argsort_cuda(
+@@ -319,6 +319,226 @@ static void top_k_argsort_cuda(
      }
  }
  
 +#if !defined(GGML_USE_HIP)
 +
-+// Partial selection for small k, obtaining the k largest elements without a full sort.
-+// CUDA only: __shfl_xor_sync below takes cub's 3-argument form, but the HIP vendor header
-+// (ggml-cuda/vendors/hip.h) maps it to a 4-argument macro, so this fails to compile under
-+// GGML_USE_HIP.  The kernels also assume a 32-lane warp throughout (CUDA_TOP_K_WARPS,
-+// threadIdx.x & 31 / >> 5, e*32), which does not hold on AMD's 64-lane wavefronts even once
-+// the call compiles.  HIP keeps using upstream's own fallback (top_k_radix_cuda above, or the
-+// full sort) unconditionally -- see the #if !defined(GGML_USE_HIP) guard around this block.
-+//
-+// Comparisons use the same monotonic uint32 mapping cub uses, not float, and break ties toward
-+// the smaller index (cub's radix sort is stable, so the original order -- ascending index -- is
-+// preserved).  That reproduces the radix sort's ordering down to signed zeros and NaNs, so the
-+// replacement is bit-identical.
++// Partial selection for small k without a full sort, bit-identical to the stable radix sort of cub.
++// CUDA only: the kernels assume a 32-lane warp, and the HIP vendor header maps __shfl_xor_sync to a
++// macro with 4 arguments.
 +#define CUDA_TOP_K_BLOCK      256
 +#define CUDA_TOP_K_WARPS      (CUDA_TOP_K_BLOCK/32)
 +#define CUDA_TOP_K_MAX_K      16
@@ -36,19 +27,13 @@ index 2639a664d..137cb7430 100644
 +    return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 +}
 +
-+// Pack the key into the high 32 bits and ~idx into the low 32.  A plain unsigned comparison then
-+// yields "key descending, index ascending" -- the same order as cub's stable radix sort -- and
-+// every comparison branch disappears.  For idx >= 0 the top bit of ~idx is always set, so a
-+// packed value of 0 can only mean "no candidate".
-+// Measured 2x faster than shuffling two 32-bit values and comparing with branches
-+// (stage 1: 22.5 -> 11.3 us).
++// A plain unsigned comparison of (key << 32 | ~idx) yields "key descending, index ascending", the order of
++// a stable radix sort. The top bit of ~idx is always set for idx >= 0, so 0 can only mean "no candidate".
 +static __device__ __forceinline__ uint64_t top_k_pack(const uint32_t k32, const int i32) {
 +    return ((uint64_t) k32 << 32) | (uint32_t) ~(uint32_t) i32;
 +}
 +
-+// Broadcast the warp maximum to every lane.  Avoiding __syncthreads is the point: doing the same
-+// thing with a block-wide tree reduction makes the k rounds of barriers the bottleneck
-+// (70.9 us against 20.6 us at k = 10).
++// Broadcast the warp maximum to every lane without __syncthreads, which would dominate the k rounds.
 +static __device__ __forceinline__ void top_k_warp_max(uint64_t & p) {
 +#pragma unroll
 +    for (int s = 16; s > 0; s >>= 1) {
@@ -244,15 +229,12 @@ index 2639a664d..137cb7430 100644
  void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      const ggml_tensor * src0   = dst->src[0];
      const float *       src0_d = (const float *) src0->data;
-@@ -333,6 +568,17 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -335,6 +555,14 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      const int64_t    k     = dst->ne[0];
      ggml_cuda_pool & pool  = ctx.pool();
  
 +#if !defined(GGML_USE_HIP) && !defined(CUB_TOP_K_AVAILABLE)
-+    // Without cub::DeviceTopK, CUDA builds otherwise fall through to upstream's sort or radix
-+    // selection below.  This guard runs before all of them; HIP builds never take this path (see
-+    // the #if !defined(GGML_USE_HIP) around top_k_partial_cuda's definition above for why)
-+    // and keep using upstream's own dispatch.
++    // Without cub::DeviceTopK, the dispatch below would fall through to a sort or a radix selection.
 +    if (ncols <= INT_MAX && nrows <= INT_MAX && k <= INT_MAX &&
 +        top_k_partial_cuda(pool, src0_d, dst_d, (int) ncols, (int) nrows, (int) k, stream)) {
 +        return;

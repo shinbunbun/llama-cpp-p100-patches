@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
-index 37b0d0e68..081d74767 100644
+index f70f94e08..900736c89 100644
 --- a/ggml/src/ggml-cuda/top-k.cu
 +++ b/ggml/src/ggml-cuda/top-k.cu
-@@ -289,6 +289,298 @@ static void top_k_radix_cuda(
+@@ -291,6 +291,298 @@ static void top_k_radix_cuda(
      }
  }
  
@@ -301,7 +301,7 @@ index 37b0d0e68..081d74767 100644
  static void top_k_argsort_cuda(
          ggml_cuda_pool & pool,
          const float * src, int * dst, int ncols, int64_t nrows, int k, bool use_cub, cudaStream_t stream) {
-@@ -856,6 +1148,13 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -846,6 +1138,13 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
  
      const int device = ggml_cuda_get_device();
  

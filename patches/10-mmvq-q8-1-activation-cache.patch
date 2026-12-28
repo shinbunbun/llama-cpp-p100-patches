@@ -1,43 +1,43 @@
-diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index ff3412801..fdfe9faa4 100644
---- a/ggml/src/ggml-cuda/common.cuh
-+++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1412,6 +1412,41 @@ struct ggml_backend_cuda_context {
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index 5d581c081..ebe275e13 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -184,6 +184,41 @@ struct ggml_backend_cuda_context {
      std::string name;
      cudaEvent_t copy_event = nullptr;
  
-+    // Single-slot cache of a matvec's q8_1-quantized activation, so that the second
-+    // matmul of a gate/up pair does not redo the identical quantization.  The key is cleared at
-+    // the top of every graph compute because it holds a tensor pointer, which a later graph may
-+    // reuse; the buffer itself is kept.
-+    //
-+    // The buffer is a plain device allocation, NOT a pool one.  The pool is a stack allocator that
-+    // asserts every free is the top of the stack, so holding a pool allocation across calls breaks
-+    // it whenever a caller allocates before mul_mat_vec_q and frees after -- which is exactly what
-+    // ggml_cuda_mul_mat_id's sorted-gather path does.  It grows and is never shrunk, so after
-+    // warmup there are no allocations at all.
++    // Single-slot cache of the q8_1 rows of a matvec src1, for matmuls that share src1.
++    // Not a pool allocation: the pool frees in LIFO order, which a buffer held across calls would break.
 +    char *              q8_1_cache_mem    = nullptr;
 +    size_t              q8_1_cache_cap    = 0;
++    std::vector<char *> q8_1_cache_retired; // outgrown buffers, captured CUDA graphs can still use them
 +    const ggml_tensor * q8_1_cache_src1   = nullptr;
 +    const void *        q8_1_cache_data   = nullptr;
++    ggml_type           q8_1_cache_type   = GGML_TYPE_COUNT;
 +    cudaStream_t        q8_1_cache_stream = nullptr;
 +    size_t              q8_1_cache_size   = 0;
 +    int64_t             q8_1_cache_s[4]   = { 0, 0, 0, 0 };
 +
-+    // Forget the key, keep the buffer.  Called at the top of every graph computation.
++    // forget the key, keep the buffer
 +    void q8_1_cache_clear() {
 +        q8_1_cache_src1   = nullptr;
 +        q8_1_cache_data   = nullptr;
++        q8_1_cache_type   = GGML_TYPE_COUNT;
 +        q8_1_cache_stream = nullptr;
 +        q8_1_cache_size   = 0;
 +    }
 +
++    // only for the destructor, see q8_1_cache_retired
 +    void q8_1_cache_free() {
 +        if (q8_1_cache_mem != nullptr) {
-+            (void) cudaFree(q8_1_cache_mem);
++            q8_1_cache_retired.push_back(q8_1_cache_mem);
 +            q8_1_cache_mem = nullptr;
 +            q8_1_cache_cap = 0;
 +        }
++        for (char * mem : q8_1_cache_retired) {
++            (void) cudaFree(mem);
++        }
++        q8_1_cache_retired.clear();
 +        q8_1_cache_clear();
 +    }
 +
@@ -45,10 +45,10 @@ index ff3412801..fdfe9faa4 100644
      cublasHandle_t cublas_handles[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
      void * cublas_workspaces[GGML_CUDA_MAX_DEVICES][GGML_CUDA_MAX_STREAMS] = {};
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index c014bbe5b..c031bceb5 100644
+index bb8bbac86..42f75eef7 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -991,6 +991,8 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
+@@ -1019,6 +1019,8 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
      std::unique_lock<std::mutex> lock(ggml_cuda_lock);
      ggml_cuda_lock_cv.wait(lock, []{ return ggml_cuda_lock_counter.load(std::memory_order_relaxed) == 0; });
  
@@ -57,53 +57,75 @@ index c014bbe5b..c031bceb5 100644
      if (copy_event != nullptr) {
          CUDA_CHECK(cudaEventDestroy(copy_event));
      }
-@@ -5619,6 +5621,10 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -2912,6 +2914,9 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
  
      ggml_cuda_set_device(cuda_ctx->device);
  
-+    // The q8_1 activation cache keys on a tensor pointer, which a later graph may
-+    // reuse for a different tensor, so it must not outlive the graph that filled it
++    // the key is a tensor pointer, which a later graph can reuse for a different tensor
 +    cuda_ctx->q8_1_cache_clear();
 +
      bool use_cuda_graph             = false;
      bool cuda_graph_update_required = false;
      const void * graph_key = nullptr;
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 3792e46d7..9967b1867 100644
+index 5657bb8e9..e597c4167 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -1719,12 +1719,65 @@ void ggml_cuda_mul_mat_vec_q(
+@@ -1690,6 +1690,33 @@ static void mul_mat_vec_q_switch_type(
      }
+ }
  
-     const int64_t ne10_padded = GGML_PAD(ne10, MATRIX_ROW_PADDING);
--    ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool(), ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
-+    ggml_cuda_pool_alloc<char> src1_q8_1_scoped(ctx.pool());
-+    char * src1_q8_1_d = nullptr;
-     {
++// makes src1 the key of the q8_1 cache and returns the buffer for its rows, which the caller must write
++static char * q8_1_cache_claim(
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src1, cudaStream_t stream, const size_t size,
++        const int64_t ne10_padded, const int64_t s11, const int64_t s12, const int64_t s13) {
++    if (size > ctx.q8_1_cache_cap) {
++        if (ctx.q8_1_cache_mem != nullptr) {
++            ctx.q8_1_cache_retired.push_back(ctx.q8_1_cache_mem);
++            ctx.q8_1_cache_mem = nullptr;
++        }
++        ggml_cuda_set_device(ctx.device);
++        CUDA_CHECK(cudaMalloc((void **) &ctx.q8_1_cache_mem, size));
++        ctx.q8_1_cache_cap = size;
++    }
++
++    ctx.q8_1_cache_src1   = src1;
++    ctx.q8_1_cache_data   = src1->data;
++    ctx.q8_1_cache_type   = src1->type;
++    ctx.q8_1_cache_stream = stream;
++    ctx.q8_1_cache_size   = size;
++    ctx.q8_1_cache_s[0]   = ne10_padded;
++    ctx.q8_1_cache_s[1]   = s11;
++    ctx.q8_1_cache_s[2]   = s12;
++    ctx.q8_1_cache_s[3]   = s13;
++
++    return ctx.q8_1_cache_mem;
++}
++
+ void ggml_cuda_mul_mat_vec_q(
+         ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst,
+         const ggml_cuda_mm_fusion_args_host * fusion) {
+@@ -1793,12 +1820,35 @@ void ggml_cuda_mul_mat_vec_q(
+     const void * src1_q8_1_d = ggml_cuda_convert_lookup(ctx, src1, GGML_TYPE_Q8_1);
+     ggml_cuda_pool_alloc<char> src1_q8_1(ctx.pool());
+     if (src1_q8_1_d == nullptr) {
+-        src1_q8_1.alloc(ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1);
 +        const size_t  q8_1_size = ne13*ne12 * ne11*ne10_padded * sizeof(block_q8_1)/QK8_1;
          const int64_t s11 = src1->nb[1] / ts_src1;
          const int64_t s12 = src1->nb[2] / ts_src1;
          const int64_t s13 = src1->nb[3] / ts_src1;
--        quantize_row_q8_1_cuda(src1_d, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+-        quantize_row_q8_1_cuda(src1->data, src1->type, src1_q8_1.get(), ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
+-        src1_q8_1_d = src1_q8_1.get();
 +
-+        // The key includes src1->data, not just the tensor pointer: ggml_cuda_mul_mat_id's
-+        // sorted-gather path declares its ggml_tensor inside the per-expert loop, so every expert
-+        // reuses the same stack address while data advances.  Without the data check, two experts
-+        // with the same token count key-match and the second silently reuses the first one's
-+        // activations.
-+        //
-+        // The gate and up matmuls of an FFN share src1, and quantize_row_q8_1_cuda does not
-+        // take src0 at all, so the second quantization is bit-for-bit the first one.  Reuse it
-+        // when the stream matches too -- a buffer written on another stream would need an event.
-+        // The cache buffer is shared, so it may only be written on the stream that owns it for
-+        // this graph.  When a second stream runs concurrently, fall back to upstream's per-call
-+        // pool allocation, which is scoped and therefore leaves the pool's LIFO order intact.
-+        const bool cacheable = ctx.q8_1_cache_stream == nullptr || ctx.q8_1_cache_stream == stream;
++        // One stream owns the cache per graph, another one would need an event.
++        // A src1 without an op can be a temporary on the stack over pool memory, both are reused with other values.
++        const bool cacheable = src1->op != GGML_OP_NONE && (ctx.q8_1_cache_stream == nullptr || ctx.q8_1_cache_stream == stream);
 +
 +        const bool hit = cacheable &&
 +                         ctx.q8_1_cache_mem != nullptr &&
 +                         ctx.q8_1_cache_src1   == src1 &&
 +                         ctx.q8_1_cache_data   == src1->data &&
++                         ctx.q8_1_cache_type   == src1->type &&
 +                         ctx.q8_1_cache_stream == stream &&
 +                         ctx.q8_1_cache_size   == q8_1_size &&
 +                         ctx.q8_1_cache_s[0]   == ne10_padded &&
@@ -113,39 +135,12 @@ index 3792e46d7..9967b1867 100644
 +
 +        if (hit) {
 +            src1_q8_1_d = ctx.q8_1_cache_mem;
-+        } else if (!cacheable) {
-+            src1_q8_1_d = src1_q8_1_scoped.alloc(q8_1_size);
-+
-+            quantize_row_q8_1_cuda(src1_d, src1_q8_1_d, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
 +        } else {
-+            if (q8_1_size > ctx.q8_1_cache_cap) {
-+                ctx.q8_1_cache_free();
-+                ggml_cuda_set_device(ctx.device);
-+                CUDA_CHECK(cudaMalloc((void **) &ctx.q8_1_cache_mem, q8_1_size));
-+                ctx.q8_1_cache_cap = q8_1_size;
-+            }
-+            src1_q8_1_d = ctx.q8_1_cache_mem;
-+
-+            quantize_row_q8_1_cuda(src1_d, src1_q8_1_d, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
-+
-+            ctx.q8_1_cache_src1   = src1;
-+            ctx.q8_1_cache_data   = src1->data;
-+            ctx.q8_1_cache_stream = stream;
-+            ctx.q8_1_cache_size   = q8_1_size;
-+            ctx.q8_1_cache_s[0]   = ne10_padded;
-+            ctx.q8_1_cache_s[1]   = s11;
-+            ctx.q8_1_cache_s[2]   = s12;
-+            ctx.q8_1_cache_s[3]   = s13;
++            char * q8_1 = cacheable ?
++                q8_1_cache_claim(ctx, src1, stream, q8_1_size, ne10_padded, s11, s12, s13) : src1_q8_1.alloc(q8_1_size);
++            quantize_row_q8_1_cuda(src1->data, src1->type, q8_1, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
++            src1_q8_1_d = q8_1;
 +        }
      }
  
      const int64_t s01 = src0->nb[1] / ts_src0;
-@@ -1750,7 +1803,7 @@ void ggml_cuda_mul_mat_vec_q(
-     const int64_t ids_stride = ids ? ids->nb[1] / ggml_type_size(ids->type) : 0;
- 
-     mul_mat_vec_q_switch_type(
--        src0->data, src0->type, src1_q8_1.get(), ids_d, fusion_local, dst_d, ne00,
-+        src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, ne00,
-         ne01,              ncols_dst,     s01, stride_col_y,     stride_col_dst,
-         ne02, nchannels_y, nchannels_dst, s02, stride_channel_y, stride_channel_dst,
-         ne03,              ne3,           s03, s13,              s3,               ids_stride, stream);

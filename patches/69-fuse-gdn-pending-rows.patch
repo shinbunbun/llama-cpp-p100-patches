@@ -1,33 +1,44 @@
-diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index ad75c64a8..6b4a75463 100644
---- a/ggml/src/ggml-cuda/common.cuh
-+++ b/ggml/src/ggml-cuda/common.cuh
-@@ -1446,6 +1446,9 @@ struct ggml_backend_cuda_context {
-     // the same index tensor, so once per graph is enough.  Cleared per graph computation.
-     const ggml_tensor * gdn_rows_src       = nullptr;
+diff --git a/ggml/src/ggml-cuda/common-context.cuh b/ggml/src/ggml-cuda/common-context.cuh
+index ebe275e13..698ac3e8e 100644
+--- a/ggml/src/ggml-cuda/common-context.cuh
++++ b/ggml/src/ggml-cuda/common-context.cuh
+@@ -232,6 +232,9 @@ struct ggml_backend_cuda_context {
+     // [TAG_CONVERT_SCRATCH] convert scratches written in the current graph_compute call
+     std::vector<ggml_tensor *> convert_written;
  
-+    // GET_ROWS nodes that an earlier kernel of the graph has already computed, to be skipped when they come up
++    // GET_ROWS nodes of the current graph that the kernel of an earlier node has computed, skipped when they come up
 +    std::vector<const ggml_tensor *> rows_done;
 +
-     // Called on every consumption; does not forget gdn_rows_src
-     void gdn_gather_clear() {
-         gdn_gather_node  = nullptr;
-@@ -1456,6 +1459,7 @@ struct ggml_backend_cuda_context {
-     void gdn_gather_reset_graph() {
-         gdn_gather_clear();
-         gdn_rows_src = nullptr;
-+        rows_done.clear();
-     }
+     // at the producer: nrows rows of type were written to the scratch
+     void convert_scratch_set(ggml_tensor * scratch, const int64_t nrows, const ggml_type type) {
+         GGML_ASSERT(nrows > 0 && nrows <= INT32_MAX);
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index ff0beb8d0..1b04fb947 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -23,6 +23,7 @@
+ #include "unary.cuh"
  
-     // Forget the key, keep the buffer.  Called at the top of every graph computation.
-diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index ab76d709b..21620827e 100644
---- a/ggml/src/ggml-cuda/ggml-cuda.cu
-+++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -4896,9 +4896,85 @@ static bool ggml_cuda_disable_fuse_gdn_prologue() {
-     return v;
+ #include <algorithm>
++#include <array>
+ #include <climits>
+ #include <cstring>
+ #include <initializer_list>
+@@ -1582,9 +1583,103 @@ static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
+     return false;
  }
  
++// walk views down to the underlying node, null on a view with an offset or a non contiguous one
++static const ggml_tensor * ggml_cuda_view_root_contig(const ggml_tensor * t) {
++    while (t != nullptr && t->view_src != nullptr) {
++        if (t->view_offs != 0 || !ggml_is_contiguous(t)) {
++            return nullptr;
++        }
++        t = t->view_src;
++    }
++    return t;
++}
++
 +static bool ggml_cuda_fuse_gdn_pending_rows() {
 +    static const bool v = ggml_cuda_env_flag("GGML_CUDA_FUSE_GDN_PENDING_ROWS");
 +    return v;
@@ -91,6 +102,10 @@ index ab76d709b..21620827e 100644
 +                std::find(rows.begin(), rows.end(), t) != rows.end()) {
 +                continue;
 +            }
++            // a matmul can read a convert scratch, which is not one of its sources, see [TAG_CONVERT_SCRATCH]
++            if (t->op == GGML_OP_MUL_MAT || t->op == GGML_OP_MUL_MAT_ID) {
++                return false;
++            }
 +            if (ggml_cuda_tensors_overlap(gr, t) || ggml_cuda_tensors_overlap(gr->src[0], t) || ggml_cuda_tensors_overlap(gr->src[1], t)) {
 +                return false;
 +            }
@@ -106,12 +121,14 @@ index ab76d709b..21620827e 100644
 +
  // conv history of a recurrent layer (build_conv_state_replay):
  // GET_ROWS(hist, cols) -> CONCAT(win, x) -> the store (VIEW, RESHAPE, VIEW, CPY) -> TRANSPOSE -> CONT -> SSM_CONV -> SILU
--static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
-+static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i, bool allow_defer) {
+ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
++    // with concurrent streams the later node can be on another stream
++    const bool allow_defer = cuda_ctx->stream_context().concurrent_events.empty();
++
      static constexpr ggml_op ops[] = {
          GGML_OP_GET_ROWS, GGML_OP_CONCAT, GGML_OP_VIEW, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_CPY,
          GGML_OP_TRANSPOSE, GGML_OP_CONT, GGML_OP_SSM_CONV, GGML_OP_UNARY,
-@@ -4992,6 +5068,20 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
+@@ -1678,6 +1773,20 @@ static int ggml_cuda_try_fuse_ssm_conv_hist(ggml_backend_cuda_context * cuda_ctx
      args.store_ss = store->nb[2]/sizeof(float);
      args.n_dst    = n_dst;
  
@@ -132,7 +149,7 @@ index ab76d709b..21620827e 100644
      ggml_cuda_op_ssm_conv_state(*cuda_ctx, args, w, silu);
      return n - 1;
  }
-@@ -5252,6 +5342,73 @@ static bool ggml_cuda_can_fuse_unary_mul_slices(const ggml_cgraph * cgraph, int
+@@ -1943,6 +2052,73 @@ static bool ggml_cuda_can_fuse_unary_mul_slices(const ggml_cgraph * cgraph, int
             (!ggml_cuda_tensors_overlap(mul, other) || (mul->data == other->data && ggml_is_contiguous(other)));
  }
  
@@ -206,7 +223,7 @@ index ab76d709b..21620827e 100644
  // gated delta net with its inputs (single gate):
  // RMS_NORM -> SCALE (q), RMS_NORM -> SCALE (k), ADD(alpha, dt) -> SOFTPLUS -> MUL(a) -> RESHAPE (gate), SIGMOID (beta),
  // GATED_DELTA_NET -> the stores of ggml_cuda_try_gdn_cache_fusion
-@@ -5445,8 +5602,16 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -2254,6 +2430,14 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
  
      ggml_tensor * node = cgraph->nodes[i];
  
@@ -219,35 +236,72 @@ index ab76d709b..21620827e 100644
 +    }
 +
      if (node->op == GGML_OP_GET_ROWS && !ggml_cuda_disable_fuse_ssm_conv_state()) {
--        if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
-+        if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i, allow_defer)) {
+         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
              return n;
+@@ -2953,6 +3137,9 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
+     for (int i = 0; i < cgraph->n_nodes; ++i) {
+         if (!ggml_cuda_disable_fuse_ssm_conv_state()) {
+             ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
++            if (ggml_cuda_fuse_gdn_pending_rows()) {
++                ggml_cuda_move_pending_rows(cgraph, i, params);
++            }
          }
-     }
-@@ -6947,6 +7112,9 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
-         for (int i = 0; i < cgraph->n_nodes; ++i) {
-             if (!ggml_cuda_disable_fuse_ssm_conv_state()) {
-                 ggml_cuda_gather_ssm_conv_state(cgraph, i, params);
-+                if (ggml_cuda_fuse_gdn_pending_rows()) {
-+                    ggml_cuda_move_pending_rows(cgraph, i, params);
-+                }
+         if (!ggml_cuda_disable_fuse_gdn_prologue()) {
+             ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+diff --git a/ggml/src/ggml-cuda/fusion.cuh b/ggml/src/ggml-cuda/fusion.cuh
+index b91663dc5..358287cbe 100644
+--- a/ggml/src/ggml-cuda/fusion.cuh
++++ b/ggml/src/ggml-cuda/fusion.cuh
+@@ -30,7 +30,10 @@ bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
+ // whether a mat-vec node can use the fused MMVQ path
+ bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor);
+ 
+-// try and fuse nodes starting at node i and return the number of nodes to skip
++// returned by ggml_cuda_try_fuse when the kernel of an earlier node has computed node i already
++#define GGML_CUDA_FUSE_DEFERRED (-1)
++
++// try and fuse nodes starting at node i and return the number of nodes to skip, or GGML_CUDA_FUSE_DEFERRED
+ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+ 
+ // add alloc deps for the fusions that need their inputs to stay alive (called from graph_optimize)
+diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
+index 4b6c22324..06c6d73ad 100644
+--- a/ggml/src/ggml-cuda/ggml-cuda.cu
++++ b/ggml/src/ggml-cuda/ggml-cuda.cu
+@@ -2759,6 +2759,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+                 stream_ctx.concurrent_events.clear();
              }
-             if (!ggml_cuda_disable_fuse_gdn_prologue()) {
-                 ggml_cuda_gather_gdn_prologue(cgraph, i, params);
+ 
++            cuda_ctx->rows_done.clear();
++
+             for (int i = 0; i < cgraph->n_nodes; i++) {
+                 ggml_tensor * node = cgraph->nodes[i];
+ #ifdef USE_CUDA_GRAPH
+@@ -2814,6 +2816,10 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+ 
+                 int nodes_to_skip = ggml_cuda_fusion_disabled() ? 0 : ggml_cuda_try_fuse(cuda_ctx, cgraph, i);
+ 
++                if (nodes_to_skip == GGML_CUDA_FUSE_DEFERRED) {
++                    continue;
++                }
++
+                 // only the first node of a fused group can join
+                 for (int j = i + 1; j <= i + nodes_to_skip; ++j) {
+                     GGML_ASSERT(!ggml_cuda_internal_async_reads(*cuda_ctx, cgraph->nodes[j]));
 diff --git a/ggml/src/ggml-cuda/ssm-conv.cu b/ggml/src/ggml-cuda/ssm-conv.cu
-index 82be6e684..4614ccb69 100644
+index ce69a25c9..932ac3251 100644
 --- a/ggml/src/ggml-cuda/ssm-conv.cu
 +++ b/ggml/src/ggml-cuda/ssm-conv.cu
-@@ -124,7 +124,7 @@ static __global__ void ssm_conv_long_token_f32(const float * __restrict__ src0,
+@@ -127,7 +127,7 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
  }
  
- // the arithmetic of ssm_conv_f32<true, ...>, column k of [window | x] is read from where it is stored
+ // the arithmetic of ssm_conv<float, true, ...>, column k of [window | x] is read from where it is stored
 -template <size_t split_d_inner, size_t d_conv>
 +template <size_t split_d_inner, size_t d_conv, bool copy_rows>
  static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, const float * w_ptr, const int src1_nb1,
                                            float * dst, const int dst_nb1, const int dst_nb2, const int64_t n_t) {
      ggml_cuda_pdl_lc();
-@@ -189,6 +189,18 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
+@@ -192,6 +192,18 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
      for (int64_t k = 0; k < args.n_dst; k++) {
          store[k * args.store_sj] = col(first + k);
      }
@@ -266,7 +320,7 @@ index 82be6e684..4614ccb69 100644
  }
  
  void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst) {
-@@ -206,8 +218,15 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
+@@ -209,8 +221,15 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
  
      const dim3 blocks(n_s, nr / threads, 1);
      const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
@@ -283,9 +337,9 @@ index 82be6e684..4614ccb69 100644
 +    }
  }
  
- template <bool apply_silu>
+ template <typename T, bool apply_silu>
 diff --git a/ggml/src/ggml-cuda/ssm-conv.cuh b/ggml/src/ggml-cuda/ssm-conv.cuh
-index 171aaa887..915b7216b 100644
+index 7e0dcdd72..856b670d1 100644
 --- a/ggml/src/ggml-cuda/ssm-conv.cuh
 +++ b/ggml/src/ggml-cuda/ssm-conv.cuh
 @@ -19,6 +19,17 @@ struct ggml_cuda_ssm_conv_state {

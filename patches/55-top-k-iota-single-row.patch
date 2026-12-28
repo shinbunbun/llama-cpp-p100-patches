@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/top-k.cu b/ggml/src/ggml-cuda/top-k.cu
-index 7128153cf..37b0d0e68 100644
+index 66acfb556..f70f94e08 100644
 --- a/ggml/src/ggml-cuda/top-k.cu
 +++ b/ggml/src/ggml-cuda/top-k.cu
-@@ -805,6 +805,14 @@ static bool top_k_partial_cuda(ggml_cuda_pool & pool, const float * src, int * d
+@@ -798,6 +798,14 @@ static bool top_k_partial_cuda(ggml_cuda_pool & pool, const float * src, int * d
  
  #endif // !defined(GGML_USE_HIP)
  
@@ -17,7 +17,7 @@ index 7128153cf..37b0d0e68 100644
  void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      const ggml_tensor * src0   = dst->src[0];
      const float *       src0_d = (const float *) src0->data;
-@@ -821,6 +829,16 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -814,6 +822,16 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
      const int64_t    k     = dst->ne[0];
      ggml_cuda_pool & pool  = ctx.pool();
  
@@ -32,9 +32,9 @@ index 7128153cf..37b0d0e68 100644
 +    }
 +
  #if !defined(GGML_USE_HIP) && !defined(CUB_TOP_K_AVAILABLE)
-     // Without cub::DeviceTopK, CUDA builds otherwise fall through to upstream's sort or radix
-     // selection below.  This guard runs before all of them; HIP builds never take this path (see
-@@ -838,12 +856,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+     // Without cub::DeviceTopK, the dispatch below would fall through to a sort or a radix selection.
+     if (ncols <= INT_MAX && nrows <= INT_MAX && k <= INT_MAX &&
+@@ -828,12 +846,7 @@ void ggml_cuda_op_top_k(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
  
      const int device = ggml_cuda_get_device();
  

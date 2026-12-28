@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
-index 202426073..918e028bf 100644
+index f808bd37e..eb31ed46d 100644
 --- a/ggml/src/ggml-backend.cpp
 +++ b/ggml/src/ggml-backend.cpp
-@@ -1269,6 +1269,9 @@ struct ggml_backend_sched {
+@@ -1283,6 +1283,9 @@ struct ggml_backend_sched {
      int n_prefetched;
      int prefetch_split;     // the split that reads the prefetched inputs
      int prefetch_backend_id; // the backend that copies them
@@ -12,7 +12,7 @@ index 202426073..918e028bf 100644
  };
  
  #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
-@@ -2280,6 +2283,94 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
+@@ -2373,6 +2376,94 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
      }
  }
  
@@ -20,9 +20,8 @@ index 202426073..918e028bf 100644
 +    return ggml_backend_dev_type(ggml_backend_get_device(backend)) == GGML_BACKEND_DEVICE_TYPE_CPU;
 +}
 +
-+// ggml_backend_sched_prefetch_inputs leaves out the inputs of the next split that this split writes:
-+// the split is cut after the last node that writes one, the remaining copies from this backend are queued at the
-+// cut, and the rest of the split runs while the next split computes
++// the inputs of the next split that this split writes are not prefetched by ggml_backend_sched_prefetch_inputs:
++// cut the split after the last node that writes one and queue their copies there, the rest runs while the next split computes
 +// returns false if the split was not cut, and then nothing was computed
 +static bool ggml_backend_sched_compute_split_prefetch(ggml_backend_sched_t sched, int split_id, enum ggml_status * status) {
 +    if (!sched->split_prefetch || split_id + 1 >= sched->n_splits) {
@@ -39,15 +38,15 @@ index 202426073..918e028bf 100644
 +
 +    // the last node that writes an input of the next split: everything after it can run while the CPU works
 +    int cut = -1;
-+    struct ggml_tensor * inputs[GGML_SCHED_MAX_SPLIT_INPUTS];
++    int inputs[GGML_SCHED_MAX_SPLIT_INPUTS]; // indices in next->inputs
 +    int n_inputs = 0;
 +    for (int i = 0; i < next->n_inputs && sched->n_prefetched + n_inputs < GGML_SCHED_MAX_SPLIT_INPUTS; i++) {
-+        struct ggml_tensor * input = next->inputs[i];
++        struct ggml_tensor * input = next->inputs[i].tensor;
 +        if ((input->flags & GGML_TENSOR_FLAG_INPUT) || tensor_backend_id(input) != backend_id ||
-+                !sched->hv_tensor_requires_copy[hash_id(input)] || !ggml_is_contiguous(input) || input->data == NULL) {
++                !ggml_backend_sched_split_input_requires_copy(sched, &next->inputs[i]) || !ggml_is_contiguous(input) || input->data == NULL) {
 +            continue;
 +        }
-+        struct ggml_tensor * input_cpy = tensor_copy(input, next->backend_id, sched->cur_copy);
++        struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, next, i);
 +        if (input_cpy == NULL || input_cpy->data == NULL || input_cpy->buffer == NULL || !ggml_backend_buffer_is_host(input_cpy->buffer) ||
 +                ggml_nbytes(input_cpy) != ggml_nbytes(input)) {
 +            continue;
@@ -60,7 +59,7 @@ index 202426073..918e028bf 100644
 +            continue;
 +        }
 +        // an input left to the regular copy would make the next split wait for the whole split
-+        inputs[n_inputs++] = input;
++        inputs[n_inputs++] = i;
 +        const struct ggml_tensor * base = input->view_src ? input->view_src : input;
 +        for (int j = split->graph.n_nodes - 1; j > cut; j--) {
 +            const struct ggml_tensor * node = split->graph.nodes[j];
@@ -90,9 +89,10 @@ index 202426073..918e028bf 100644
 +    }
 +
 +    for (int i = 0; i < n_inputs; i++) {
-+        struct ggml_tensor * input_cpy = tensor_copy(inputs[i], next->backend_id, sched->cur_copy);
-+        ggml_backend_tensor_get_async(backend, inputs[i], input_cpy->data, 0, ggml_nbytes(inputs[i]));
-+        sched->prefetched[sched->n_prefetched++] = inputs[i];
++        struct ggml_tensor * input     = next->inputs[inputs[i]].tensor;
++        struct ggml_tensor * input_cpy = ggml_backend_sched_split_input_copy(sched, next, inputs[i]);
++        ggml_backend_tensor_get_async(backend, input, input_cpy->data, 0, ggml_nbytes(input));
++        sched->prefetched[sched->n_prefetched++] = input;
 +    }
 +    // recorded again after the copies queued by ggml_backend_sched_prefetch_inputs, so the next split waits for both
 +    sched->prefetch_split      = split_id + 1;
@@ -107,7 +107,7 @@ index 202426073..918e028bf 100644
  static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t sched) {
      GGML_ASSERT(sched);
      struct ggml_backend_sched_split * splits = sched->splits;
-@@ -2325,7 +2416,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
+@@ -2418,7 +2509,10 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
          }
  
          if (!sched->callback_eval) {
@@ -119,7 +119,7 @@ index 202426073..918e028bf 100644
              if (ec != GGML_STATUS_SUCCESS) {
                  return ec;
              }
-@@ -2450,6 +2544,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
+@@ -2586,6 +2680,11 @@ ggml_backend_sched_t ggml_backend_sched_new(
          }
      }
  

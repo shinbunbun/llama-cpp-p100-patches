@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index dc0c95bf4..9e260b4fb 100644
+index 425aaf318..bae3a0ff7 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -3433,6 +3433,288 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
+@@ -3586,6 +3586,290 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
      return ggml_threadpool_new_impl(tpp, NULL, NULL);
  }
  
@@ -55,7 +55,9 @@ index dc0c95bf4..9e260b4fb 100644
 +
 +static bool moe_miss_weight_supported(const struct ggml_tensor * mm, enum ggml_type vec_dot_type) {
 +    const struct ggml_tensor * w = mm->src[0];
-+    return w->extra == NULL && w->ne[3] == 1 && w->nb[0] == ggml_type_size(w->type) &&
++    // the fused kernel writes F32 and does not apply the weight and input scales
++    return mm->type == GGML_TYPE_F32 && mm->src[3] == NULL && mm->src[4] == NULL &&
++        w->extra == NULL && w->ne[3] == 1 && w->nb[0] == ggml_type_size(w->type) &&
 +        type_traits_cpu[w->type].vec_dot && type_traits_cpu[w->type].vec_dot_type == vec_dot_type;
 +}
 +
@@ -291,7 +293,7 @@ index dc0c95bf4..9e260b4fb 100644
  enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
      ggml_cpu_init();
  
-@@ -3440,6 +3722,12 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
+@@ -3593,6 +3877,12 @@ enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cpl
      GGML_ASSERT(cplan->n_threads > 0);
      GGML_ASSERT(cplan->work_size == 0 || cplan->work_data != NULL);
  
@@ -304,7 +306,7 @@ index dc0c95bf4..9e260b4fb 100644
      int n_threads                               = cplan->n_threads;
      struct ggml_threadpool * threadpool = cplan->threadpool;
  
-@@ -3981,6 +4269,13 @@ void ggml_cpu_init(void) {
+@@ -4134,6 +4424,13 @@ void ggml_cpu_init(void) {
              ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
          }
  
