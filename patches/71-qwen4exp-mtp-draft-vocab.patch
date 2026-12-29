@@ -1,8 +1,8 @@
 diff --git a/src/llama-model.cpp b/src/llama-model.cpp
-index 55eda8544..317ce4527 100644
+index d65f0eb67..c02ba52f8 100644
 --- a/src/llama-model.cpp
 +++ b/src/llama-model.cpp
-@@ -2704,7 +2704,7 @@ void llama_model::build_draft_head(const llama_model_loader & ml) {
+@@ -2575,7 +2575,7 @@ void llama_model::build_draft_head(const llama_model_loader & ml) {
      }
  
      // only these MTP graphs read draft_head
@@ -11,7 +11,7 @@ index 55eda8544..317ce4527 100644
          LLAMA_LOG_WARN("%s: LLAMA_MTP_DRAFT_VOCAB ignored (not supported for this architecture)\n", __func__);
          return;
      }
-@@ -2724,6 +2724,13 @@ void llama_model::build_draft_head(const llama_model_loader & ml) {
+@@ -2595,6 +2595,13 @@ void llama_model::build_draft_head(const llama_model_loader & ml) {
          return;
      }
  
@@ -26,15 +26,15 @@ index 55eda8544..317ce4527 100644
      const int64_t n_vocab    = output->ne[1];
  
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 46d645e12..7842c08ca 100644
+index cf3aa9dfa..47d6cb122 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -1088,7 +1088,18 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -1110,7 +1110,18 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      cb(cur, "result_norm", -1);
      res->t_embd = cur;
  
--    cur = build_lora_mm(model.output, cur, model.output_s);
-+    if (model.draft_head && model.output_s == nullptr && cur->ne[1] == 1 && (loras == nullptr || loras->empty())) {
+-    cur = build_lora_mm(model.output, cur);
++    if (model.draft_head && cur->ne[1] == 1 && (loras == nullptr || loras->empty())) {
 +        const int64_t n_vocab = model.output->ne[1];
 +
 +        cur = ggml_mul_mat(ctx0, model.draft_head, cur);                 // [n_sub, 1]
@@ -44,7 +44,7 @@ index 46d645e12..7842c08ca 100644
 +        cur = ggml_get_rows(ctx0, cur, model.draft_map);                 // [1, n_vocab]
 +        cur = ggml_reshape_2d(ctx0, cur, n_vocab, 1);
 +    } else {
-+        cur = build_lora_mm(model.output, cur, model.output_s);
++        cur = build_lora_mm(model.output, cur);
 +    }
      cb(cur, "result_output", -1);
      res->t_logits = cur;

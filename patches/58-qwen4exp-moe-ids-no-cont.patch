@@ -1,8 +1,8 @@
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 7a94dc671..1e435fe77 100644
+index 4533e7fa7..962182163 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -1925,12 +1925,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_moe_cached(ggml_tensor * cur, c
+@@ -2217,12 +2217,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_moe_cached(ggml_tensor * cur, c
      }
      ggml_build_forward_expand(gf, weights);
  

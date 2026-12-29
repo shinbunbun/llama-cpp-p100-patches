@@ -1,13 +1,23 @@
-diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 18eec5e6b..6fbfb0958 100644
---- a/ggml/src/ggml-cuda/ggml-cuda.cu
-+++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -2595,6 +2595,29 @@ static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
-     if (src0->type == GGML_TYPE_F8_E4M3 && ggml_cuda_mul_mat_fp8(ctx, src0, src1, dst)) {
-         return;
+diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
+index 0553311cb..1e9362865 100644
+--- a/ggml/src/ggml-cuda/mm.cu
++++ b/ggml/src/ggml-cuda/mm.cu
+@@ -10,7 +10,9 @@
+ #include "mmvf.cuh"
+ #include "mmvq.cuh"
+ 
++#include <algorithm>
+ #include <cctype>
++#include <cstdlib>
+ #include <cstring>
+ 
+ static __global__ void k_compute_batched_ptrs(
+@@ -517,6 +519,32 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
+             return weight_scale != nullptr;
+         }
      }
-+    // A speculative verify batch sends the LM head down the cuBLAS path, whose F16 copy of the
-+    // vocab matrix stays resident in the pool afterwards. Column chunks through MMVQ need no copy.
++
++    // cuBLAS needs an F16 copy of src0, which stays in the pool. Column chunks through MMVQ need no copy.
 +    static const int64_t chunk_min_mib = getenv("GGML_CUDA_MMVQ_CHUNK_MIN_MIB") ? atoll(getenv("GGML_CUDA_MMVQ_CHUNK_MIN_MIB")) : -1;
 +    if (chunk_min_mib >= 0 && ggml_is_quantized(src0->type) && ggml_cuda_should_use_mmvq(src0->type, cc, MMVQ_MAX_BATCH_SIZE) &&
 +            ne11 > MMVQ_MAX_BATCH_SIZE && ne11 <= 4*MMVQ_MAX_BATCH_SIZE &&
@@ -17,6 +27,9 @@ index 18eec5e6b..6fbfb0958 100644
 +            const int64_t n = std::min<int64_t>(MMVQ_MAX_BATCH_SIZE, ne11 - c);
 +            ggml_tensor src1_c = *src1;
 +            ggml_tensor dst_c  = *dst;
++            // [TAG_CONVERT_SCRATCH] the scratch belongs to the original tensor, a copy must not look like its producer
++            src1_c.op    = GGML_OP_NONE;
++            src1_c.extra = nullptr;
 +            src1_c.ne[1] = n;
 +            dst_c.ne[1]  = n;
 +            src1_c.data  = (char *) src1->data + c*src1->nb[1];
@@ -27,8 +40,8 @@ index 18eec5e6b..6fbfb0958 100644
 +            }
 +            ggml_cuda_mul_mat_vec_q(ctx, src0, &src1_c, nullptr, &dst_c);
 +        }
-+        return;
++        return false;
 +    }
-     ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
+     return ggml_cuda_mul_mat_cublas(ctx, src0, src1, dst);
  }
  

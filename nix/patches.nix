@@ -9,12 +9,11 @@
 {
   # Keep in sync with inputs.llama-cpp-src.url in flake.nix -- flake inputs must
   # be literals, so the tag cannot be shared between the two.
-  llamaCppTag = "v1.1.0";
+  llamaCppTag = "v1.2.0";
 
   patches = [
     ../patches/01-vmad-dp4a-sm60.patch
     ../patches/02-mmvq-rows-per-block-sm60.patch
-    ../patches/04-concat-non-cont-flat.patch
     ../patches/05-mmvf-f32-pascal.patch
     ../patches/07-mmvq-moe-rows-sm60.patch
     ../patches/09-mmvq-nwarps-small-k-sm60.patch
@@ -29,10 +28,6 @@
     ../patches/20-fuse-add-unary-mul.patch
     ../patches/21-sched-reset-lazy.patch
     ../patches/22-decode-sched-slots.patch
-    ../patches/23-fuse-gdn-beta-sigmoid.patch
-    ../patches/24-fuse-gdn-state-gather.patch
-    ../patches/25-gdn-gather-single-snapshot.patch
-    ../patches/27-fuse-concat-gather.patch
     ../patches/28-top-k-partial.patch
     ../patches/29-mmvq-iq3xxs-grid-smem.patch
     ../patches/30-mmvq-ksigns-smem.patch
@@ -51,11 +46,6 @@
     ../patches/45-qwen4exp-qsa-sparse-gather.patch
     ../patches/46-qwen4exp-moe-expert-cache.patch
     ../patches/47-sched-split-inputs-cap.patch
-    ../patches/49-qwen4-35b-a3b-backport.patch
-    ../patches/50-qwen3-coder-empty-string-arg.patch
-    ../patches/51-fuse-hc-post-sigmoid.patch
-    ../patches/52-topk-moe-norm-bias.patch
-    ../patches/53-rs-read-in-place.patch
     ../patches/54-fuse-gdn-conv-state-prologue.patch
     ../patches/55-top-k-iota-single-row.patch
     ../patches/56-top-k-warp.patch
@@ -77,5 +67,6 @@
     ../patches/72-cpu-fuse-moe-miss.patch
     ../patches/73-moe-cache-upload-threads.patch
     ../patches/74-moe-cache-cold-refresh.patch
+    ../patches/75-rms-norm-launch-bounds-sm60.patch
   ];
 }

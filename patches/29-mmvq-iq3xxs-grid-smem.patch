@@ -1,8 +1,8 @@
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 48c7b6119..9dab78501 100644
+index 67092fec5..fda309c0a 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -772,6 +772,11 @@ static __global__ void mul_mat_vec_q(
+@@ -800,6 +800,11 @@ static __global__ void mul_mat_vec_q(
      constexpr vec_dot_q_cuda_t vec_dot_q_cuda = get_vec_dot_q_cuda(type);
  
      const     int tid = warp_size*threadIdx.y + threadIdx.x;
@@ -14,7 +14,7 @@ index 48c7b6119..9dab78501 100644
      const     int row0 = rows_per_cuda_block*blockIdx.x;
      const     int blocks_per_row_x = ncols_x / qk;
      constexpr int blocks_per_iter = vdr * nwarps*warp_size / qi;
-@@ -1058,6 +1063,13 @@ static __global__ void mul_mat_vec_q_moe(
+@@ -1135,6 +1140,13 @@ static __global__ void mul_mat_vec_q_moe(
      }
  
      const uint32_t token_idx   = threadIdx.y;
@@ -29,23 +29,16 @@ index 48c7b6119..9dab78501 100644
      const int      blocks_per_row_x = ncols_x / qk;
      constexpr int  blocks_per_iter  = vdr * warp_size / qi;
 diff --git a/ggml/src/ggml-cuda/vecdotq.cuh b/ggml/src/ggml-cuda/vecdotq.cuh
-index d5ff93b91..deb96c72e 100644
+index ea594861c..cdf11a3b2 100644
 --- a/ggml/src/ggml-cuda/vecdotq.cuh
 +++ b/ggml/src/ggml-cuda/vecdotq.cuh
-@@ -1232,6 +1232,29 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
+@@ -1233,6 +1233,22 @@ static __device__ __forceinline__ float vec_dot_iq2_s_q8_1(
  #define VDR_IQ3_XXS_Q8_1_MMVQ 2
  #define VDR_IQ3_XXS_Q8_1_MMQ  2
  
-+// The 32 lanes of a warp index iq3xxs_grid independently, so a global load of it
-+// is split into as many sectors as there are distinct addresses and replayed
-+// serially; staging the 1 KiB table in shared memory leaves only bank conflicts.
-+// __constant__ is worse than global here, because the constant cache broadcasts
-+// one address per cycle and a divergent index serialises 32 ways.
-+//
-+// Every kernel that reaches vec_dot_iq3_xxs_q8_1 must call iq3xxs_grid_smem_init()
-+// first, before any early return, because it contains a __syncthreads().  The
-+// dispatch goes through a function-pointer table, so a missing call is not a
-+// compile error: it reads uninitialised shared memory and returns wrong values.
++// Lanes with divergent indices replay a global load of iq3xxs_grid, shared memory only has bank conflicts.
++// Every kernel that reaches vec_dot_iq3_xxs_q8_1 must call iq3xxs_grid_smem_init() before any early return, it has a
++// __syncthreads(). A missing call is not a compile error, it gives wrong results.
 +static __device__ __forceinline__ uint32_t * iq3xxs_grid_smem() {
 +    __shared__ uint32_t s_grid[256];
 +    return s_grid;
@@ -62,7 +55,7 @@ index d5ff93b91..deb96c72e 100644
  static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
      const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
  
-@@ -1241,10 +1264,12 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
+@@ -1242,10 +1258,12 @@ static __device__ __forceinline__ float vec_dot_iq3_xxs_q8_1(
      const uint8_t * q3 = (const uint8_t *) &q3_packed;
      const uint32_t aux32 = get_int_b2(bq3->qs, QK_K/16 + iqs/2);
  

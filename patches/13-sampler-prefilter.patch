@@ -1,5 +1,5 @@
 diff --git a/common/sampling.cpp b/common/sampling.cpp
-index 078bfd984..13b40a399 100644
+index 078bfd984..df28dbf0d 100644
 --- a/common/sampling.cpp
 +++ b/common/sampling.cpp
 @@ -9,6 +9,7 @@
@@ -10,33 +10,13 @@ index 078bfd984..13b40a399 100644
  #include <climits>
  #include <cmath>
  #include <cstring>
-@@ -109,6 +110,145 @@ struct ring_buffer {
+@@ -109,6 +110,117 @@ struct ring_buffer {
      std::vector<T> data;
  };
  
-+// Selects a superset of the `nkeep` highest logits without materialising the whole vocabulary.
-+//
-+// set_logits() below builds one llama_token_data (12 bytes) per vocabulary entry on every single
-+// sampled token, and the first sampler that needs an ordering then sweeps all of them again.  On
-+// Qwen3 (n_vocab 151936) that is 1.8 MB written and re-read per token, and it is on the critical
-+// path: the sampler runs after llama_synchronize(), so the GPU idles through it.  Measured on a
-+// llama-server decode loop it is 0.32 ms per token, 2.2% of end-to-end throughput on a Tesla P100.
-+// The cost is on the host and does not shrink as the GPU gets faster, and vocabularies keep growing.
-+//
-+// Only the top few candidates can ever be selected once top-k runs, so scan the raw float logits
-+// instead and copy out just those.  The scan keeps a threshold equal to the nkeep-th largest logit
-+// seen so far, which makes the common case a compare that fails, and tests a whole 64-wide block at
-+// a time so the rejection is one vectorised pass.  common_sampler_prefilter_nkeep() decides whether
-+// the chain is one where this is provably equivalent; see there.
-+//
-+// The block test ORs the comparisons rather than reducing to a max.  A float max reduction is a
-+// serial dependency chain that the compiler will not vectorise (std::max is not associative across
-+// NaN), which measured ~7x slower than the OR form: 130 us vs 19 us per token over a 151936-entry
-+// vocabulary.  Integer OR has no such problem.
-+//
-+// Elements equal to the threshold are dropped, so `out` holds *a* valid top-nkeep set (ties broken
-+// by position) rather than a specific one.  That is all the caller's argument needs: every excluded
-+// token has a logit <= the smallest kept one.
++// Selects `nkeep` highest logits, ties broken by position, without materialising the whole vocabulary.
++// The block test ORs the comparisons rather than reducing to a max: a float max reduction is a serial
++// dependency chain that compilers do not vectorise.
 +static void common_sampler_prefilter(
 +        const float * logits, int n_vocab, int nkeep, std::vector<int32_t> & out) {
 +    const int cap = 4*nkeep;
@@ -83,25 +63,17 @@ index 078bfd984..13b40a399 100644
 +    }
 +}
 +
-+// Number of candidates set_logits() must keep for the prefilter to be equivalent to building the
-+// whole vocabulary, or 0 when it is not.
-+//
-+// Samplers that run before top-k must either be no-ops or only ever lower logits, and the number of
-+// tokens they can lower must be bounded, because the margin over top_k is what guarantees enough
-+// untouched candidates survive.  Penalties qualify: they touch at most penalty_last_n distinct
-+// tokens, and with repeat >= 1 and non-negative freq/present the arithmetic is monotone
-+// non-increasing.  Anything past top-k sees exactly the same top-k either way, so it does not
-+// matter what it is.
++// Number of candidates set_logits() must keep to be equivalent to building the whole vocabulary, or 0.
++// Samplers before top-k must only lower logits, and only a bounded number of tokens, so that enough untouched
++// candidates survive. Penalties qualify (at most penalty_last_n tokens, repeat >= 1, freq/present >= 0).
 +static int common_sampler_prefilter_nkeep(const common_params_sampling & params, const llama_vocab * vocab) {
 +    static const bool enabled = getenv("LLAMA_SAMPLER_PREFILTER")
 +        ? atoi(getenv("LLAMA_SAMPLER_PREFILTER")) != 0 : true;
 +
 +    const int n_vocab = llama_vocab_n_tokens(vocab);
 +
-+    // common_sampler_init merges the model's suppress tokens into the logit_bias sampler and places
-+    // it ahead of params.samplers, so a chain can reach top-k through logit_bias without the user
-+    // asking for any bias.  A -INFINITY only lowers, but the count is not bounded by the margin, so
-+    // both cases fall back rather than widen it.
++    // common_sampler_init merges the suppress tokens of the model into the logit_bias sampler, ahead of params.samplers.
++    // Their count is not bounded by the margin, so fall back.
 +    int32_t n_suppress = 0;
 +    llama_vocab_get_suppress_tokens(vocab, &n_suppress);
 +
@@ -156,7 +128,7 @@ index 078bfd984..13b40a399 100644
  struct common_sampler {
      common_params_sampling params;
  
-@@ -124,6 +264,8 @@ struct common_sampler {
+@@ -124,6 +236,8 @@ struct common_sampler {
  
      // for rejection sampling; independent of the draft, or the target distribution is not preserved
      std::mt19937 rng;
@@ -165,7 +137,7 @@ index 078bfd984..13b40a399 100644
  
      void reset() {
          prev.clear();
-@@ -131,7 +273,7 @@ struct common_sampler {
+@@ -131,7 +245,7 @@ struct common_sampler {
          llama_sampler_reset(chain);
      }
  
@@ -174,7 +146,7 @@ index 078bfd984..13b40a399 100644
          const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
          const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
          const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
-@@ -156,9 +298,25 @@ struct common_sampler {
+@@ -156,9 +270,25 @@ struct common_sampler {
          } else {
              const auto * logits = llama_get_logits_ith(ctx, idx);
              GGML_ASSERT(logits != nullptr);
@@ -203,7 +175,7 @@ index 078bfd984..13b40a399 100644
              }
          }
  
-@@ -449,6 +607,8 @@ struct common_sampler * common_sampler_init(
+@@ -449,6 +579,8 @@ struct common_sampler * common_sampler_init(
          /* .cur_p   = */ {},
          // mix it, the chain and the draft are seeded from this one too
          /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
@@ -212,7 +184,7 @@ index 078bfd984..13b40a399 100644
      };
  
      return result;
-@@ -533,6 +693,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+@@ -533,6 +665,8 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
          /* .cur     = */ gsmpl->cur,
          /* .cur_p   = */ gsmpl->cur_p,
          /* .rng     = */ gsmpl->rng,
@@ -221,7 +193,7 @@ index 078bfd984..13b40a399 100644
      };
  }
  
-@@ -554,6 +716,10 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+@@ -554,6 +688,10 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
      dst->cur_p      = src->cur_p;
      dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
      dst->rng        = src->rng;
@@ -232,7 +204,7 @@ index 078bfd984..13b40a399 100644
      dst->t_total_us = src->t_total_us;
  }
  
-@@ -624,7 +790,13 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
+@@ -624,7 +762,13 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
      auto & chain = gsmpl->chain;
      auto & cur_p = gsmpl->cur_p; // initialized by set_logits
  

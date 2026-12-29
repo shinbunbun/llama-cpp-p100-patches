@@ -1,26 +1,18 @@
-diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 7db5efb29..dbc354896 100644
---- a/ggml/src/ggml-cuda/ggml-cuda.cu
-+++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -4872,6 +4872,32 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 65aa5ba52..bdff403d0 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -2356,6 +2356,24 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
          }
      }
  
-+    // Fuse ADD -> UNARY -> MUL into one launch (Qwen3.5's gate preprocessing).  These three
-+    // launches are 0.65% of decode GPU time, dominated by launch overhead rather than work.
-+    //
-+    // Off by default: same unguarded-memory-range hazard as 19's pre-add fusion above (its
-+    // prologue reads the bias add's inputs in the same kernel that writes the ADD's `dst`,
-+    // without going through `ggml_cuda_check_fusion_memory_ranges`) -- see the comment there.
++    // ADD -> UNARY -> MUL, the gate preprocessing of the gated delta net. Off by default for the same reason as above
 +    if (node->op == GGML_OP_ADD) {
-+        static bool enable_aum = getenv("GGML_CUDA_FUSE_ADD_UNARY_MUL") != nullptr &&
-+                                 std::atoi(getenv("GGML_CUDA_FUSE_ADD_UNARY_MUL"));
++        static const bool enable_aum = ggml_cuda_env_flag("GGML_CUDA_FUSE_ADD_UNARY_MUL");
 +        if (enable_aum) {
 +            static const ggml_op aum_ops[3] = { GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_MUL };
 +            int idxs[3];
 +            if (ggml_cuda_collect_ops(cgraph, i, aum_ops, 3, idxs)) {
-+                // All three destinations are written, so nothing is eliminated: list them all
-+                // in outputs
 +                const int outs[3] = { idxs[0], idxs[1], idxs[2] };
 +                if (ggml_can_fuse_subgraph_ext(cgraph, idxs, 3, aum_ops, outs, 3) &&
 +                    ggml_cuda_op_fused_add_unary_mul(*cuda_ctx, cgraph->nodes[idxs[0]],
@@ -36,26 +28,16 @@ index 7db5efb29..dbc354896 100644
      int  fused_node_count  = 0;
  
 diff --git a/ggml/src/ggml-cuda/unary.cu b/ggml/src/ggml-cuda/unary.cu
-index b3b6aa48d..7021b5f40 100644
+index 62aaf0376..d97b7a93f 100644
 --- a/ggml/src/ggml-cuda/unary.cu
 +++ b/ggml/src/ggml-cuda/unary.cu
-@@ -761,6 +761,114 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
+@@ -779,6 +779,101 @@ void ggml_cuda_op_unary_mul(ggml_backend_cuda_context & ctx, ggml_tensor * unary
      }
  }
  
 +/* fused add + unary + mul */
 +
-+// Qwen3.5's linear-attention layers emit, once per layer,
-+//   gate = mul(softplus(add(alpha, ssm_dt.bias)), ssm_a)
-+// The tensors hold only num_v_heads * n_tokens elements (32..160), so all three kernels finish
-+// instantly and the measured 8-10 us is almost entirely launch overhead.  Upstream does fuse
-+// UNARY+MUL, but it requires ggml_are_same_shape, which fails once n_tokens > 1 (the
-+// speculative-decoding verify batch), and the preceding ADD always passes through untouched.
-+//
-+// Both intermediates (the ADD and UNARY destinations) are still written, so no node is
-+// eliminated.  The safety condition is therefore just "the ops are ADD, UNARY, MUL" and "the
-+// chain is connected": other readers of the intermediates still see the same values, and the
-+// output is bit-identical.
++// mul(op(add(a, bias)), scale) with bias and scale broadcast over the rows. All three dsts are written.
 +template <float (*op)(float)>
 +static __global__ void fused_add_unary_mul_f32(const float * __restrict__ a,
 +                                               const float * __restrict__ bias,
@@ -114,7 +96,6 @@ index b3b6aa48d..7021b5f40 100644
 +
 +bool ggml_cuda_op_fused_add_unary_mul(ggml_backend_cuda_context & ctx,
 +                                      ggml_tensor * add_node, ggml_tensor * unary_node, ggml_tensor * mul_node) {
-+    // The chain must be connected; for both ADD and MUL the larger operand is src[0]
 +    if (unary_node->src[0] != add_node || mul_node->src[0] != unary_node) {
 +        return false;
 +    }
@@ -122,7 +103,6 @@ index b3b6aa48d..7021b5f40 100644
 +        return false;
 +    }
 +
-+    // All F32, contiguous, identically shaped
 +    for (const ggml_tensor * t : { (const ggml_tensor *) add_node->src[0], (const ggml_tensor *) add_node,
 +                                   (const ggml_tensor *) unary_node,       (const ggml_tensor *) mul_node }) {
 +        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_are_same_shape(t, add_node)) {
@@ -130,7 +110,6 @@ index b3b6aa48d..7021b5f40 100644
 +        }
 +    }
 +
-+    // The addend and the multiplier broadcast along rows (ssm_dt.bias / ssm_a)
 +    if (!ggml_cuda_is_row_broadcast(add_node->src[1], add_node) ||
 +        !ggml_cuda_is_row_broadcast(mul_node->src[1], add_node)) {
 +        return false;
@@ -155,7 +134,7 @@ index b3b6aa48d..7021b5f40 100644
  
  void ggml_cuda_op_relu_sqr(ggml_backend_cuda_context & ctx, ggml_tensor * relu_node, ggml_tensor * sqr_node) {
 diff --git a/ggml/src/ggml-cuda/unary.cuh b/ggml/src/ggml-cuda/unary.cuh
-index c6ffdb9d6..a7c59481c 100644
+index 06267488f..1101cc58e 100644
 --- a/ggml/src/ggml-cuda/unary.cuh
 +++ b/ggml/src/ggml-cuda/unary.cuh
 @@ -93,6 +93,11 @@ void ggml_cuda_op_xielu(ggml_backend_cuda_context & ctx, ggml_tensor * dst);

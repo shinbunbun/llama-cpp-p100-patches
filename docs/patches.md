@@ -2,10 +2,10 @@
 
 日本語版: [patches.ja.md](patches.ja.md)
 
-65 patches (63 performance patches, the backport 49 and the parser fix 50), grouped by scope below, except
-51–62 and 63–74, two groups which were each measured together and are kept together at the end; the application order is the file
+56 patches (55 performance patches and the launch fix 75), grouped by scope below, except
+54–62 and 63–74, two groups which were each measured together and are kept together at the end; the application order is the file
 numbering. Order matters: several touch the same files, and later ones build
-on earlier ones. All 65 are generated against llama.cpp `v1.1.0`, where they
+on earlier ones. All 56 are generated against llama.cpp `v1.2.0`, where they
 apply at zero fuzz and zero offset (see [patches.nix](../nix/patches.nix)
 and the top-level README for the current `llamaCppTag`).
 
@@ -35,11 +35,25 @@ Patches 18 `fuse-sibling-nodes` and 26 `cpy-fused-rows` were deleted at
 longer in the graph, and 18's `L2_NORM` half had not fired on gated delta-net
 models since `v0.5.0`.
 
+Patches 04 `concat-non-cont-flat`, 49 `qwen4-35b-a3b-backport`, 50
+`qwen3-coder-empty-string-arg`, 51 `fuse-hc-post-sigmoid`, 52 `topk-moe-norm-bias`
+and 53 `rs-read-in-place` were deleted at `v1.2.0` because upstream has them
+(ggml-org/llama.cpp#33389, #33626, #33772, #33707, #32943 and #30139). 51's
+`GGML_CUDA_DISABLE_FUSE_HC_POST_SIGMOID` went with it.
+
+Patches 23 `fuse-gdn-beta-sigmoid`, 24 `fuse-gdn-state-gather`, 25
+`gdn-gather-single-snapshot` and 27 `fuse-concat-gather` were deleted at
+`v1.2.0`. The set without them is no slower than the `v1.1.0` set with them on
+the two gated delta-net models measured (9B and 35B-A3B), and MTP greedy output
+matches; the four were not switched one at a time. Their kill switches
+(`GGML_CUDA_DISABLE_FUSE_GDN_BETA`, `..._FUSE_GDN_GATHER`,
+`GGML_CUDA_DISABLE_CONCAT_ROWS`, `..._FUSE_CONCAT_GATHER`) no longer exist.
+
 Patch numbers are not reused.
 
 Every patch carries its full reasoning — including the measurements that
 justify it and the alternatives that were tried and rejected — in the comments
-it adds to the source. This page is the index. Patches 32–47 and 49–74 are the exception:
+it adds to the source. This page is the index. Patches 32–47 and 54–75 are the exception:
 their measurements live on this page rather than in the source.
 
 **Scope** classifies who benefits:
@@ -47,14 +61,14 @@ their measurements live on this page rather than in the source.
 | Scope | Meaning |
 |---|---|
 | `sm_60` | Gated to Pascal GP100 (no DP4A, full-rate HFMA2). Do not apply elsewhere without measuring. |
-| `no DP4A` | Reached only by NVIDIA GPUs without DP4A — GP100 and Maxwell/Kepler — which take their own MMQ tile table. A build compiled only for such an arch also routes newer cards here. |
+| `no DP4A` | Reached only by NVIDIA GPUs without DP4A — GP100 and Maxwell/Kepler — which take their own MMQ tile table and, since `v1.2.0`, their own MMVQ launch table. A build compiled only for such an arch also routes newer cards here. |
 | `pre-Turing` | Gated to NVIDIA before Turing. **This includes Volta, which does have tensor cores and was not measured.** |
+| `pre-Volta` | Gated to NVIDIA before Volta. |
 | `all archs` | Not architecture-gated at all: every GPU gets the change. Measured only on sm_60. |
 | `CUDA` | Architecture-independent CUDA improvement. |
 | `CUDA (delta-net)` | Architecture-independent, but only fires for models with a gated delta-net block (Qwen3-Next, Qwen3.5, Qwen3.8-Flash-Next and the other architectures in the same filter). |
 | `host` | CPU-side; the faster the GPU, the larger the share. |
 | `model` | Depends on a model architecture, not on hardware. |
-| `parser` | The server's chat-output parser: every model on that parser, any hardware. |
 
 Unless stated otherwise, output is **bit-identical** to the unpatched build.
 
@@ -70,12 +84,11 @@ do it without the extraction: ~15 → ~6.75 SASS instructions.
 
 **+6.5–6.8% decode.** Numerically identical.
 
-### 02 · `mmvq-rows-per-block-sm60` — `pre-Turing`
+### 02 · `mmvq-rows-per-block-sm60` — `no DP4A`
 
 MMVQ computes one output row per block and re-reads the q8_1 activation row
 from L2 once per output row. On pre-Turing NVIDIA that load — not DRAM
-bandwidth (32–34% of peak) and not instruction count — is the limit (measured on
-GP100/sm_60; the other pre-Turing parts are an inference from that).
+bandwidth (32–34% of peak) and not instruction count — is the limit (measured on GP100/sm_60; Maxwell and Kepler are an inference from that).
 
 Sweep at ncols_dst 1 (9B Q4_0, `llama-bench` tg32): 1 → 46.9, 2 → 54.1, **4 →
 57.7 (+23.0%)**, 8 → 57.2 t/s.
@@ -84,7 +97,7 @@ Sweep at ncols_dst 1 (9B Q4_0, `llama-bench` tg32): 1 → 46.9, 2 → 54.1, **4 
 shipped 2 rows measured +15.4% (Q4_0) / +16.5% (Q4_1) end-to-end; the +23.0%
 figure is `llama-bench tg32`, which has no speculative decoding — see
 [benchmarking.md](benchmarking.md) on why that harness can disagree with the
-real workload. Turing and later and GCN keep upstream values.
+real workload. Since `v1.2.0` the values apply only to NVIDIA without DP4A (below cc 6.1), through a table of their own; every other card, Volta included, and HIP and MUSA keep upstream values.
 
 ### 05 · `mmvf-f32-pascal` — `pre-Turing`
 
@@ -113,11 +126,13 @@ not done without DP4A. The kernel is 20.1% of an MoE decode step.
 every GPU gets 4 and upstream's 2 is not preserved anywhere. Only sm_60 was
 measured; if you are on Turing or later, measure or revert this one.
 
-### 09 · `mmvq-nwarps-small-k-sm60` — `pre-Turing`
+### 09 · `mmvq-nwarps-small-k-sm60` — `no DP4A`
 
 The block is 4 warps wide regardless of K, but a thread only enters the K loop
 if `tid/(qi/vdr) < ncols_x/qk`. With small K the tail of the block idles for
 the whole kernel: IQ3_XXS at K=512 used 16 of 128 threads.
+
+Since `v1.2.0` this too applies only to NVIDIA without DP4A.
 
 Passing "just enough warps to cover K" from the host: IQ3_XXS 64.03 → 36.64 µs,
 Q3_K 106.59 → 48.27, IQ2_XS 24.00 → 20.76.
@@ -166,6 +181,10 @@ cache into a scratch buffer. ggml-alloc sizes that scratch at graph reservation
 for the **maximum** context: 4 bytes per token per KV column, 4 KiB/token for a
 4-head × 256 KV — 320 MiB at ctx 81,920 and 1,024 MiB at 262,144, paid whether
 the context is used or not, on top of the KV cache itself.
+
+At `v1.2.0` upstream reads q4_0/q4_0 and q8_0/q8_0 K/V directly in this kernel
+(with the default `GGML_CUDA_FA_QUANTS`), so there is no F16 scratch and this patch does not come into play for those
+types. The figures below were measured before that, with q4_0 KV.
 
 The patch converts in chunks of 16,384 tokens, runs the kernel once per chunk
 with at least two parallel blocks so it writes unnormalized partials plus
@@ -236,18 +255,17 @@ Ampere, Blackwell, CDNA, RDNA) are untouched; note that
 `ggml_cuda_highest_compiled_arch` decides which table a card takes, so a build
 compiled only for a no-DP4A arch sends every card here.
 
+### 75 · `rms-norm-launch-bounds-sm60` — `pre-Volta`
+
+Not a performance patch. Upstream's `RMS_NORM` + `MUL` kernel that also writes
+q8_1 rows (ggml-org/llama.cpp#34122) takes 72 registers per thread on sm_60 in the
+instance used for rows wider than 4,096 columns. With 1,024 threads per block the
+ceiling is 64, so the launch fails with `too many resources requested for launch`,
+and a Q8_0 model did not start. Before Volta this adds `__launch_bounds__`, which
+brings it to 64 (F32) and 63 (BF16). The other `rms_norm_f32` instances also
+compile differently on sm_60; speed has not been measured.
+
 ## Architecture-independent CUDA
-
-### 04 · `concat-non-cont-flat` — `CUDA`
-
-The non-contiguous concat kernel maps one block to each `(i1, i2, i3)` and
-loops `i0` over `blockDim.x`, so only `min(ne0, 256)` threads work. Delta-net's
-conv-state concat is `ne0 = 4..8` with `ne1 = 8192`: 2.1M threads to move 32k
-elements, 128 KiB in 33 µs — 4 GB/s on a 732 GB/s card.
-
-One thread per output element: **18.0 → 4.7 µs** at the real shape, 1.8% of
-decode GPU time. (The 33 µs above is the same kernel measured in isolation; 128
-KiB is the `ne0 = 4` end of the range, 224 KiB the `ne0 = 8` end.)
 
 ### 10 · `mmvq-q8-1-activation-cache` — `CUDA`
 
@@ -264,7 +282,11 @@ optional.
 that asserts every free is the top of the stack, so an allocation held across
 calls breaks it as soon as some caller allocates before `mul_mat_vec_q` and
 frees after — which is exactly what `ggml_cuda_mul_mat_id`'s sorted-gather path
-does. It is a plain grow-only device allocation instead. Taking it out of the
+does. It is a plain grow-only device allocation instead. Since `v1.2.0` an
+outgrown buffer is not freed but kept until the context is destroyed, because
+captured CUDA graphs can still use it. Rows that upstream has already quantized
+(ggml-org/llama.cpp#34122) are used first, and the figures above have not been
+re-measured with that. Taking it out of the
 pool arena changes address layout, and `ggml_cuda_check_fusion_memory_ranges`
 decides fusion from actual addresses, which is where most of the ~0.5% goes.
 
@@ -309,6 +331,10 @@ in its prologue.
 
 `k_bin_bcast` 5,514 → 1,872 launches, at the cost of `rms_norm_f32<1024>` going
 6.53 → 8.19 µs. **+0.70%**, bit-identical (measured on a dense model).
+
+At `v1.2.0`, enabling it takes the `RMS_NORM` + `MUL` that upstream also uses to
+write q8_1 rows (ggml-org/llama.cpp#34122), so those rows are quantized again
+later; the output is the same.
 
 **Off by default since the v0.4.0 rebase.** See the hazard note after patch
 20 below for why, and what enabling it (`GGML_CUDA_FUSE_PRE_ADD=1`) actually
@@ -720,10 +746,17 @@ only for rows of at least `CUDA_TOP_K_MIN_NCOLS` = 4,096 columns:
   packed with a warp ballot over a scanned base, so the result does not depend
   on block execution order
 
-At `v1.1.0`, with the variable set, it is also taken at any row width wherever
-upstream's dispatch would otherwise pick its own radix top-k
-(`top_k_radix_cuda`, see patch 28): that kernel writes the selection in
-`atomicAdd` order, which differs from run to run.
+It is also taken at any row width wherever upstream's dispatch would otherwise
+pick its own radix top-k (`top_k_radix_cuda`, see patch 28): that kernel writes
+the selection in `atomicAdd` order, which differs from run to run. Since `v1.2.0`
+this part is **on by default on pre-Turing NVIDIA cards**, where the gather of patch
+45 is the default path; `GGML_CUDA_TOP_K_SELECT=0` turns it off and `=1` extends it to
+later cards and MUSA. The gather is also taken on AMD, on MUSA and with
+`LLAMA_KV_ROWS_DISABLE=1`; without this kernel the order can still vary there, and HIP
+builds do not have it. Rows are processed in chunks, which bounds the histogram memory to 64 MB. On
+`v1.1.0` it needed the variable, so with 45 on and no variables set, the same
+prompt could give different output from one request to the next. A build whose
+CUB provides `DeviceTopK` does not have this kernel and still varies.
 
 Index order is not cosmetic. An unordered (atomicAdd) output changed model
 output — max |dlogprob| 5.22 at 40k — because the sparse gather of patch 45
@@ -743,65 +776,6 @@ End to end: decode 40k 48.6 → **47.5 ms (−2.3%)**, prefill of 2,050 tokens
 These are architecture-independent CUDA changes, but they only fire for models
 with a gated delta-net linear-attention block.
 
-### 23 · `fuse-gdn-beta-sigmoid` — `CUDA`
-
-`beta = sigmoid(x)` folded into `gated_delta_net`. `unary_op_kernel<op_sigmoid>`
-fired as often as `gated_delta_net_cuda` itself (4,080 launches, 6.86 ms), and
-4,032 of those had `grid = 1` — pure launch overhead. gdn already folds the `g`
-side's `expf`.
-
-Node-preserving: gdn also writes the folded node's dst, so no use-count
-analysis is needed and the result is bit-identical. At `v1.1.0` it does not
-fire when the sigmoid's input overlaps the sigmoid's or gdn's output in memory
-(the fused kernel reads the one while it writes the others), nor where gdn
-takes its MMA path or is given replay inputs.
-Kill switch: `GGML_CUDA_DISABLE_FUSE_GDN_BETA`.
-
-### 24 · `fuse-gdn-state-gather` — `CUDA`
-
-The SSM state `GET_ROWS` (a 2 MiB gather) folded into `gated_delta_net`.
-`k_get_rows_float_vec` fired as often as gdn (3,984 launches, 46.24 ms, 1.4% of
-decode) and did nothing but copy 2 MiB out of the cache and hand it over.
-gdn already writes the *new* state directly into the cache, so it reads the
-input directly too.
-
-The `GET_ROWS` is ten nodes ahead, so this adds a mechanism to defer a node's
-execution and fold it into its consumer. Disabled when concurrent streams are
-in use, where reordering is unsafe. At `v1.1.0` it fires only for a single-row
-`GET_ROWS`: with the cache fusion the kernel writes the cache it reads, and
-with several sequences one could read the row another writes in the same
-launch. It is also skipped where gdn takes its MMA path or is given replay
-inputs.
-Kill switch: `GGML_CUDA_DISABLE_FUSE_GDN_GATHER`.
-
-### 25 · `gdn-gather-single-snapshot` — `CUDA`
-
-Snapshot the row indices once per graph rather than once per layer. Every SSM
-layer uses the same index tensor; doing it per layer added 4,080 device-to-device
-copies (+7.31 ms).
-
-### 27 · `fuse-concat-gather` — `CUDA`
-
-The conv-state `GET_ROWS` folded into the `CONCAT` that follows it, which
-requires making `dim == 0` CONCAT run one thread per row. `build_conv_state`
-gathers a 96 KiB row and immediately concatenates it; both kernels ran at 42 and
-51 GB/s, 7–8% of the ceiling, limited by index arithmetic (`concat_cont<T,0>`
-does a **64-bit runtime division** by an `ne0` of 4, and GP100 has no 64-bit
-divider).
-
-Microbenchmark: 7.203 µs for the two kernels → **2.819 fused (−61%)**.
-
-**Per-row alone is a null result** (+0.006% mean, 3 of 8 rounds positive):
-one thread per row only wins when the dst row is exactly 16 B — one vector
-store. Per-row **plus** fusion is +0.74% mean, 7 of 8 rounds positive, because
-a whole launch disappears. The non-fused path is therefore restricted to
-16 B rows.
-
-Kill switches: `GGML_CUDA_DISABLE_CONCAT_ROWS`,
-`GGML_CUDA_DISABLE_FUSE_CONCAT_GATHER`.
-
----
-
 ### 39 · `gdn-lanes-per-column` — `CUDA`
 
 Before `v0.7.0` the gated delta-net kernel spread one state column over a whole
@@ -818,7 +792,8 @@ Upstream now assigns four columns per warp itself, i.e. 8 lanes per column
 columns per warp, 16 lanes per column instead of 8 — each lane holds half the
 rows, for one more reduction step and twice the threads — from
 `GGML_GDN_LPC_MIN_TOK` tokens up (default 32). Unset is upstream's 8, and
-`GGML_GDN_LPC=8` changes nothing. Only `S_v == 128` on a 32-lane device has the
+`GGML_GDN_LPC=8` changes nothing. At `v1.2.0` the variable is also ignored when
+q, k and v are BF16. Only `S_v == 128` on a 32-lane device has the
 instantiation, so elsewhere the variable is ignored. 16 is now the wider
 setting where it used to be the narrower one, so the figures below, 16 lanes
 against a full warp, do not carry over; 16 against 8 has not been measured.
@@ -886,7 +861,8 @@ vs `build_graph` 8.5–54.5 ms — the reset was the largest term.**
 
 Walk the used bitmap and restore only touched entries. The invariant that
 unused entries are `(-1, NULL, false)` is established once in
-`ggml_backend_sched_new` and maintained inductively.
+`ggml_backend_sched_new` and maintained inductively. Since `v1.2.0` upstream's
+`ggml_backend_sched_set_graph_size` does that initialisation.
 
 **+0.94%**, bit-identical.
 
@@ -938,6 +914,12 @@ rebuild, and decode aborts on `GGML_ASSERT(bcj.nodes[i])` in
 it, on a dense 9B model). Prefill usually survives only because its ubatches
 exceed the token cap and never take a slot. Under `-sm tensor` no slot is ever
 used, and `LLAMA_DEC_SLOTS` and `LLAMA_DEC_MAX_TOK` have no effect.
+
+At `v1.2.0`, a context that shares its parent's compute buffers (the MTP draft
+context, by default) has no slots unless `LLAMA_DEC_SLOTS` is set, since slots
+would undo the saving; the effect on draft speed has not been measured on its
+own. Slots are also not used while upstream's MoE cache borrows the compute
+buffer.
 
 Slots are disabled as well when the memory is a hybrid memory with an active
 k-pool (`v0.6.0`: the sparse-attention MoE, and also GLM5-Next, which was not
@@ -1024,7 +1006,9 @@ scheduler uses it only in graphs that do not reference it, and publishes an
 epoch counter and a high-water extent so the owner can see which bytes were
 clobbered and repair them. The uploads run on their own backend, which no
 graph-level synchronize covers, so the owner waits for them with
-`ggml_backend_sched_staging_synchronize()` before it repairs anything, and drops
+`ggml_backend_sched_staging_synchronize()` before it repairs anything (since
+`v1.2.0` that also waits for the copies out of the area, a gap found by reading
+the code and not reproduced), and drops
 the registration with `ggml_backend_sched_clear_staging_area()` before the buffer
 goes away. The producer table holds 16 backends; a scheduler that does not fit
 leaves weight prefetch off rather than borrow memory nothing would wait for.
@@ -1039,6 +1023,8 @@ upstream's own MoE cache (`--moe-cache-mib`) is active: the prefetch would
 bypass the copy callback that serves experts from that cache.
 
 Off by default (`LLAMA_SCHED_WPF=<MiB>`; 1000 in the measured configuration).
+The first time a scheduler uses a prefetched weight it logs
+`weight prefetch in use`.
 Appending to a 40k context, and a fresh 20k prompt:
 
 | | off | on |
@@ -1080,7 +1066,9 @@ buffer went from 2,596 MiB to 9,512 MiB and the context no longer fit on a
 `v0.6.0`, with 45 rewritten, the same configuration fits either way: 3,402 MiB
 without it, 1,976 MiB with it. The cap is fixed at
 `GGML_SCHED_MAX_SPLIT_INPUTS` and counts each distinct new input a node brings, so it
-does not drift with the input list's capacity. It is **off by default** and
+does not drift with the input list's capacity. At `v1.2.0`, where upstream keeps a
+copy of a host weight per split, a weight not yet among this split's inputs counts
+as new. It is **off by default** and
 enabled with `GGML_SCHED_SPLIT_INPUTS_CAP=1`: it moves split boundaries on any
 graph that reaches the cap, and only this workload has been shown to need it.
 
@@ -1090,7 +1078,7 @@ graph that reaches the cap, and only this workload has been shown to need it.
 
 Restricts the vocabulary of the **MTP draft head only**, on the qwen35 and
 qwen35moe MTP graphs, and with 71 on qwen4exp (other architectures ignore it with a warning, and at
-`v1.1.0` so does a Hadamard-folded LM head). Splitting a width-1
+`v1.1.0` so does a Hadamard-folded LM head, and since `v1.2.0` a model whose LM head is already trimmed by `d2t`). Splitting a width-1
 Q4_1 GEMV by grid X shows 12.7% of it is one tensor — `output.weight`, 606 MiB
 — at 1188.8 µs per call, 535 GB/s, 73% of HBM2 peak: purely bandwidth-bound.
 75% of that is the draft side, 8.1% of the decode wall.
@@ -1301,6 +1289,11 @@ The chunked output is joined with a pairwise concat tree rather than a
 left-leaning chain, which would recopy every earlier chunk at each step.
 `LLAMA_QSA_TREE_CONCAT`, which used to select the tree, no longer has an effect.
 
+At `v1.2.0` upstream can pass the selected cells to flash attention as a list of
+KV rows (ggml-org/llama.cpp#33007) on Turing and later. Where that works, it is
+used instead of this patch even with `LLAMA_QSA_GATHER=1`;
+`LLAMA_KV_ROWS_DISABLE=1` brings the gather back. The P100 is not affected.
+
 ### 46 · `qwen4exp-moe-expert-cache` — `model`
 
 With 48 layers of 512 experts the routed weights do not fit on a 16 GiB card, so
@@ -1318,7 +1311,8 @@ eps form of the expert weight normalization.
 Upstream has its own GPU cache for host-side experts (`--moe-cache-mib`,
 ggml-org/llama.cpp#29887, off by default). The two do not stack: in a context
 with upstream's cache enabled this one is not allocated, and `LLAMA_MOE_CACHE`
-is ignored with a warning.
+is ignored with a warning. It is also bypassed while a LoRA adapter is loaded, since
+the GPU slots hold the base weights only.
 
 `LLAMA_MOE_CACHE=<slots>` enables it (off when unset), with
 `LLAMA_MOE_CACHE_INTERVAL` (default 32) the replan period,
@@ -1389,96 +1383,16 @@ was taken during development on a 56-slot configuration, and the p ≥ 0.5 figur
 comes from the 59/78-against-61/78 comparison in between. Nothing here was
 re-scored on the published build.
 
-### 49 · `qwen4-35b-a3b-backport` — `model`
+## Qwen4-35B-A3B decode: 54–62
 
-Not a performance patch. It backports the part of upstream's Qwen4-35B-A3B
-support (ggml-org/llama.cpp#33626, first released in `v1.1.1`) that a `v1.1.0`
-build needs to load and serve the model: the `qwen4` pre-tokenizer, the compact
-`<think></think>` and `tool` role handling in the qwen3-coder parser,
-`reasoning_effort="off"` in the server, the model type label of the 40-layer
-`qwen4exp` shape, and the guard that keeps a file without experts from
-dividing by zero. The model shares the `qwen4exp` architecture with
-Qwen3.8-Flash-Next, so 42 and 45–47 apply to it unchanged. The converter, the
-chat template file, the dense-FFN path and the tests of #33626 are left out:
-GGUFs converted upstream carry their own template and load as they are, and a
-dense Qwen4 file is refused at load for its missing expert tensors. The patch
-goes away at the rebase onto `v1.1.1` or later.
-
-Two of its changes reach other models, exactly as they do upstream. Any model
-on the qwen3-coder parser whose template ends the generation prompt with
-`<think></think>` when thinking is off is treated as compact; Nemotron 3 Nano
-is one, although it writes `<think>\n` when thinking is on.
-`reasoning_effort="off"` is handled like `"none"` on every model: it sets
-`enable_thinking` to false and drops the effort, so a template that does not
-read `enable_thinking` renders its default effort instead of an unknown one.
-
-Upstream's limits carry over as well. The Qwen4 template takes `low`, `high`,
-`xhigh` and `off`, so any other `reasoning_effort` is an HTTP 400; it rejects
-an effort other than `off` when `enable_thinking` is false; and
-`reasoning_effort="off"` loses to an `enable_thinking: true` in
-`chat_template_kwargs`. A tool argument that contains a `</parameter>` line is
-cut there; 50 fixes the one that is a single newline.
-
-Measured on the P100 with a UD-IQ4_XS file at ctx 262,144, q4_0 KV, ubatch
-6144, `--n-cpu-moe 40` and
-`LLAMA_QSA_CHUNK=64 LLAMA_QSA_PAD=1 LLAMA_MMVQ_MMID_MAX=31 LLAMA_MOE_CACHE=120 LLAMA_MOE_CACHE_MAXTOK=31 LLAMA_MOE_CACHE_INTERVAL=128 LLAMA_SCHED_PREFETCH=1 LLAMA_SCHED_WPF=1000 GGML_OP_OFFLOAD_MIN_BATCH=768 GGML_CUDA_TOP_K_SELECT=1 GGML_CUDA_GETROWS_FLAT_MAX=64 GGML_CUDA_GETROWS_Q4_0_BLK=1 GGML_GDN_LPC=16 LLAMA_QWEN4EXP_HC_FOLD=1 GGML_SCHED_SPLIT_INPUTS_CAP=1`:
-decode 30.3–39.2 t/s at 40k over five sessions (38.0–39.2 in the quietest,
-30.3 with the host at a load average of 24: the experts run on the host, so
-the figure moves with whatever else the CPU is doing) and 33.3–33.7 t/s at 210k in one, cold prefill 562 / 537 t/s, 13,843 MiB
-peak. Stock `v1.1.1` with the same file, ubatch 2048 and no environment
-variables decodes 17.7–20.1 t/s at 40k with `--n-cpu-moe 40` (7,009 MiB peak)
-and 23.3–23.8 t/s with `--n-cpu-moe 22` (18 expert layers on the GPU,
-14,325 MiB after load); at 210k, measured with `--n-cpu-moe 40` only,
-10.3–11.4 t/s.
-
-## Chat parser
-
-### 50 · `qwen3-coder-empty-string-arg` — `parser`
-
-Not a performance patch, and not upstream yet: the parser half of
-ggml-org/llama.cpp#33772, which is still open. The qwen3-coder tool-call
-parser expects a string argument as `<parameter=name>\n…\n</parameter>`. A
-model that writes an empty value as `<parameter=name>\n</parameter>` leaves
-no closing sequence of its own, so the parser reads on to the next one and the
-argument becomes the markup in between (ggml-org/llama.cpp#33752). In an edit
-tool that is the replacement text: the call succeeds and writes
-`</parameter>\n</function>\n</tool_call>…` into the file. The patch takes the
-newline after the opening tag as an optional lead instead of part of the tag,
-so that form parses as an empty string.
-
-Qwen4-35B-A3B writes empty values that way some of the time, with thinking on
-or off. On the seven tool-call scenarios used for 49, before the patch an edit
-with an empty or single-newline replacement took the following markup as its
-value in four sessions. With it, 140 scenario runs (four seeds each of
-thinking on and off, streamed and not, and the server default) made 365
-calls, none of which took markup into an argument and none of which failed to
-parse; of the 37 edits in the two replacement scenarios, 36
-carried an empty string and one a two-line replacement the model chose instead. The `</parameter>` cut listed under 49 is a separate
-limit and still happens.
-
-What it costs, on every model that uses this parser:
-
-- `<parameter=name>\n</parameter>` is read as empty, so a model that writes a
-  single newline in that form loses it. The canonical form of one newline,
-  `<parameter=name>\n\n\n</parameter>`, still parses as `"\n"`.
-- A value whose first line is `</parameter>` is read as empty; before the
-  patch it parsed.
-- The newline after the opening tag is no longer forced by the grammar. On an
-  argument that takes a string or another type, a model that omits it gets the
-  number, null or object back as a string.
-
-The tests of #33772 are left out. The patch goes away once the base carries
-upstream's fix.
-
-## Qwen4-35B-A3B decode: 51–62
-
-These twelve come from decode on Qwen4-35B-A3B (`qwen4exp`, 40 layers) with
-part of the routed experts on the host. 51–56 port upstream pull requests; 57–62
-are this repository's own. Each port goes away once the base carries it. The
+These come from decode on Qwen4-35B-A3B (`qwen4exp`, 40 layers) with
+part of the routed experts on the host. The round was twelve patches, 51–62, on
+`v1.1.0`; 51–53 are upstream since `v1.2.0`. 54–56 carry upstream pull requests
+or what is left of one; 57–62 are this repository's own. Each port goes away once the base carries it. The
 tests that come with them, upstream's and this repository's, are left out of
 the patches.
 
-They were measured **only together**, on top of the rest of the set; no patch
+They were measured **only together**, as 51–62, on top of the rest of the set; no patch
 has a figure of its own except where its entry gives one. On the P100 with a
 UD-IQ4_XS file at ctx 262,144, q4_0 KV, `--n-cpu-moe 40` and the expert cache
 (46), without MTP, with 57 switched on (`LLAMA_QSA_POOL_VIEW=1`) and 62 left
@@ -1501,59 +1415,24 @@ Except for 62, temperature-0 output in this configuration is **bit-identical** w
 51–62, compared without MTP and with it. 57 and 62 are **off by default**; the
 rest are on, each with a kill switch.
 
-### 51 · `fuse-hc-post-sigmoid` — `CUDA`
-
-Port of ggml-org/llama.cpp#33707. Upstream fuses
-`SCALE -> SIGMOID -> SCALE -> DSV4_HC_POST` into the hyper-connection post
-kernel. When the inject weights already carry their `1/hc`, because a merged
-`hc_*_down_inject` was scaled before the split or folded by 42, the leading
-`SCALE` is gone and the chain is `SIGMOID -> SCALE -> DSV4_HC_POST`, which did not
-match. This fuses that three-op form too. Where the tensor is not folded, 59
-gives the inject its own `SCALE` again, so there the four-op form applies. Only graphs with `DSV4_HC_POST`
-(DeepSeek-V4, `qwen4exp`) reach it.
-Kill switch: `GGML_CUDA_DISABLE_FUSE_HC_POST_SIGMOID=1`.
-
-### 52 · `topk-moe-norm-bias` — `CUDA`
-
-Port of ggml-org/llama.cpp#32943, which is in `v1.1.1`. The top-k MoE fusion
-also takes an expert weight normalization that adds a bias to the weight sum
-(a `SCALE` with scale 1) instead of clamping it, as DeepSeek-V4.1 and models
-with an expert weight norm epsilon build it. The model above normalizes with
-`CLAMP`, so it does not fire there. No kill switch.
-
-### 53 · `rs-read-in-place` — `model`
-
-Port of ggml-org/llama.cpp#30139, which is in `v1.1.1`. Models with recurrent
-state (Mamba, RWKV, gated delta-net and the others that go through `build_rs`)
-read the states of a ubatch straight from the cache rows when they already sit
-in the ubatch's own cells, instead of gathering a copy first. Rollback
-snapshots, zeroed states and the gated delta-net replay inputs still go through
-the copy. On
-single-sequence decode the state `GET_ROWS` become empty, so 24 and 27, which
-fold those gathers into their consumers, no longer fire there.
-Kill switch: `LLAMA_RS_DISABLE_IN_PLACE=1`.
-
 ### 54 · `fuse-gdn-conv-state-prologue` — `CUDA (delta-net)`
 
-Port of ggml-org/llama.cpp#33868, which upstream merged after `v1.1.1`. Two
-fusions: the conv history of a recurrent layer
-(`GET_ROWS`/`CONCAT` -> the state store -> `TRANSPOSE` -> `CONT` -> `SSM_CONV` -> `SILU`),
-and the gated delta-net prologue (the two `RMS_NORM -> SCALE` of q and k, the
-gate's `ADD -> SOFTPLUS -> MUL`, the beta `SIGMOID`) into the
-`GATED_DELTA_NET` kernel. It sits on top of 23, 24 and 39: the fused kernel
-keeps 23 and 24's arguments, launches two columns per warp under
-`GGML_GDN_LPC=16`, and is not taken while 24 or 27 holds a deferred gather for
-that node.
+This was a port of ggml-org/llama.cpp#33868, which adds two fusions: the conv
+history of a recurrent layer, and the gated delta-net prologue (the two
+`RMS_NORM -> SCALE` of q and k, the gate's `ADD -> SOFTPLUS -> MUL`, the beta
+`SIGMOID`) into the `GATED_DELTA_NET` kernel. `v1.2.0` has both, so only what
+upstream does not do is left, on top of 39:
 
-Beyond upstream, the prologue fusion is limited to ubatches of up to 32 tokens,
-as the conv fusion already is upstream. Upstream leaves prefill to its chunked tensor-core kernel, which pre-Turing cards do not
-take, so there a prompt ubatch would recompute the norms in every warp of every
-token; prefill stays on 23 and 39. The allocation dependency that keeps the
-conv input alive is likewise only added where the conv fusion fires, since on a prompt
-ubatch it grew the reserved compute buffer by the size of that input.
-Kill switches: `GGML_CUDA_DISABLE_FUSE_SSM_CONV_STATE=1`,
-`GGML_CUDA_DISABLE_FUSE_GDN_PROLOGUE=1`; `GGML_CUDA_GDN_PROLOGUE_MAX_TOK`
-(default 32) moves the prologue's limit.
+- the prologue fusion is limited to ubatches of up to 32 tokens by default on
+  cards before Turing. Upstream leaves prefill to its chunked tensor-core kernel,
+  which those cards do not take, so there a prompt ubatch would recompute the
+  norms in every warp of every token. `GGML_CUDA_GDN_PROLOGUE_MAX_TOK` sets the
+  limit and, when set, applies to every GPU
+- the allocation dependency that keeps the conv input alive is added only for
+  up to 32 tokens, where the conv fusion fires, so a prompt ubatch does not grow
+  the compute buffer
+- kill switches: `GGML_CUDA_DISABLE_FUSE_SSM_CONV_STATE=1`,
+  `GGML_CUDA_DISABLE_FUSE_GDN_PROLOGUE=1`
 
 ### 55 · `top-k-iota-single-row` — `CUDA`
 
@@ -1611,7 +1490,7 @@ and the gated shared expert with the `ffn_out` `ADD` after it
 expert's `SIGMOID` and `MUL` after the routed experts, next to the `ADD`; its
 matmuls are still expanded before the CPU split, as in 46. Each step is rounded
 as the op it replaces, so the result is **bit-identical**. It fires for up to
-32 tokens, and only then adds the allocation dependencies it needs, so a prompt
+32 tokens and an F32 result, and only then adds the allocation dependencies it needs, so a prompt
 ubatch keeps its kernels and its compute buffer.
 Kill switches: `GGML_CUDA_DISABLE_FUSE_MOE_FFN_TAIL=1`;
 `LLAMA_QWEN4EXP_SHEXP_GATE_EARLY=1` restores the old graph order.
@@ -1730,7 +1609,7 @@ weight int in two loads. This kernel first copies whole rows into shared memory 
 16-byte loads. The mapping of threads to weights, the partial sums and the
 reduction order are those of `mul_mat_vec_q`, so the result is **bit-identical**. It
 takes K = 2048 with 4,096 rows or more (the LM head) and K = 8192, with 1 or 2
-columns. The LM head goes from 1,318 to 909 µs for one column on its own.
+columns. At `v1.2.0` 63, 64 and 66 are used only for an F32 result. The LM head goes from 1,318 to 909 µs for one column on its own.
 Smaller K = 2048 tensors (the shared experts) were faster on their own but not
 inside the graph, so they are left out.
 **Off by default**: `GGML_CUDA_Q8_STAGED_LONG=1`.
@@ -1746,7 +1625,8 @@ up projection, 8.4 → 7.2 µs for one column and 11.6 → 8.0 for two.
 `SCALE -> SILU -> MUL_MAT(Q8_0)` in front of a short row (K ≤ 512, 1 or 2
 columns): the kernel that computes the SILU quantizes it straight into the
 activation cache of 10, and neither intermediate is written. One launch fewer per
-hyper-connection, 80 per graph. The values are those of the three steps in turn:
+hyper-connection, 80 per graph. At `v1.2.0` a weight with a per-tensor scale is
+left alone. The values are those of the three steps in turn:
 **bit-identical. Off by default**: `GGML_CUDA_FUSE_SILU_Q8_1=1`.
 
 ### 66 · `mmvq-q5k-staged-sm60` — `sm_60`
@@ -1767,7 +1647,8 @@ against it, and reduces 32 lane sums together, halving the values per lane at ea
 step, instead of one at a time. The additions are the same in the same tree, so it is
 **bit-identical**; the tile kernel used from 8 tokens on is not, which is why that was
 not extended downwards. With 52,000 q4_0 keys: one token 104 → 40 µs, two 198 → 56.
-The gain grows with the context. It takes 128-dimensional keys with 4 heads.
+The gain grows with the context. It takes 128-dimensional keys with 4 heads, at
+`v1.2.0` F8_E4M3 keys included.
 **Off by default**: `GGML_CUDA_INDEXER_SHARE_KEYS=1`.
 
 ### 68 · `fuse-unary-mul-slices` — `CUDA`
@@ -1781,10 +1662,10 @@ with two or more tokens the fusion stopped. This accepts operands whose
 ### 69 · `fuse-gdn-pending-rows` — `CUDA (delta-net)`
 
 A gated delta-net graph with rollback replay copies three pending rows per layer with
-`GET_ROWS`. The conv-history kernel of 54 copies them along the way, and the
+`GET_ROWS`. The conv-history fusion's kernel (upstream's, see 54) copies them along the way, and the
 three nodes launch nothing, 90 launches fewer per graph on this model. The graph
 optimizer first moves them behind the `SILU`; the fusion is not taken when anything in
-between touches the memory involved. One sequence only. **Bit-identical.
+between touches the memory involved, or, at `v1.2.0`, when a `MUL_MAT` or `MUL_MAT_ID` lies between. One sequence only. **Bit-identical.
 Off by default**: `GGML_CUDA_FUSE_GDN_PENDING_ROWS=1`. It does nothing with
 `GGML_CUDA_DISABLE_FUSE_SSM_CONV_STATE=1`.
 
@@ -1823,7 +1704,8 @@ barriers between them, with the threads taking chunks from one counter, and retu
 without waking anyone when nothing missed. The dot products, the quantization and the
 SWIGLU are the existing functions, so it is **bit-identical**. A layer without a miss
 goes from 65 to 4 µs, one with a miss from 126 to 80. It takes graphs of exactly
-these four nodes with up to 4 tokens, in an OpenMP build, without repacked weights
+these four nodes with up to 4 tokens, at `v1.2.0` only with F32 results and no
+weight or input scales, in an OpenMP build, without repacked weights
 or NUMA. **Off by default**: `GGML_CPU_FUSE_MOE_MISS=1`.
 
 ### 73 · `moe-cache-upload-threads` — `model`

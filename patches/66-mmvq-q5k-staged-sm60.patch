@@ -28,11 +28,13 @@ SOFTWARE.
 
 diff --git a/ggml/src/ggml-cuda/mmvq-q5k-sm60.cu b/ggml/src/ggml-cuda/mmvq-q5k-sm60.cu
 new file mode 100644
-index 000000000..ddfe6e4bd
+index 000000000..6b583dd35
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmvq-q5k-sm60.cu
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,201 @@
 +#include "mmvq-q5k-sm60.cuh"
++#include "common-math.cuh"
++#include "common-reduce.cuh"
 +#include "vecdotq.cuh"
 +
 +// Bit-identical to mul_mat_vec_q: the thread -> weights mapping, the rounding steps and the reduction order must stay the same.
@@ -205,10 +207,10 @@ index 000000000..ddfe6e4bd
 +}
 +
 +bool ggml_cuda_mmvq_q5k_sm60(
-+        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const char * src1_q8_1,
++        ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const void * src1_q8_1,
 +        const int stride_col_y, ggml_tensor * dst) {
 +    static const bool enabled = getenv("GGML_CUDA_Q5K_STAGED") && atoi(getenv("GGML_CUDA_Q5K_STAGED"));
-+    if (!enabled || src0->type != GGML_TYPE_Q5_K || ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_PASCAL) {
++    if (!enabled || src0->type != GGML_TYPE_Q5_K || dst->type != GGML_TYPE_F32 || ggml_cuda_info().devices[ctx.device].cc != GGML_CUDA_CC_PASCAL) {
 +        return false;
 +    }
 +    const int64_t ne01      = src0->ne[1];
@@ -233,32 +235,32 @@ index 000000000..ddfe6e4bd
 +}
 diff --git a/ggml/src/ggml-cuda/mmvq-q5k-sm60.cuh b/ggml/src/ggml-cuda/mmvq-q5k-sm60.cuh
 new file mode 100644
-index 000000000..e69d21e63
+index 000000000..34981f4ff
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/mmvq-q5k-sm60.cuh
 @@ -0,0 +1,9 @@
 +#pragma once
 +
-+#include "common.cuh"
++#include "common-context.cuh"
 +
 +// Q5_K matvec for sm_60, K = 2048, 4096 rows or more, 1-2 columns, bit-identical to mul_mat_vec_q.
 +// Enabled by GGML_CUDA_Q5K_STAGED=1. Returns false without launching anything when the shape does not qualify.
 +bool ggml_cuda_mmvq_q5k_sm60(
-+    ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const char * src1_q8_1,
++    ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const void * src1_q8_1,
 +    int stride_col_y, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
-index 5382cfcff..ec54b322f 100644
+index 686cd73d5..bd1490e19 100644
 --- a/ggml/src/ggml-cuda/mmvq.cu
 +++ b/ggml/src/ggml-cuda/mmvq.cu
-@@ -1,6 +1,7 @@
+@@ -7,6 +7,7 @@
  #include "mmvq.cuh"
  #include "mmvq-f16-sm60.cuh"
  #include "mmvq-q8-sm60.cuh"
 +#include "mmvq-q5k-sm60.cuh"
+ #include "convert.cuh"
  #include "quantize.cuh"
- #include "unary.cuh"
- #include "vecdotq.cuh"
-@@ -1917,6 +1918,9 @@ void ggml_cuda_mul_mat_vec_q(
+ #include "fusion.cuh"
+@@ -1959,6 +1960,9 @@ void ggml_cuda_mul_mat_vec_q(
      if (!ids && !fusion && ggml_cuda_mmvq_q8_sm60(ctx, src0, src1, src1_q8_1_d, s11, dst)) {
          return;
      }
@@ -267,4 +269,4 @@ index 5382cfcff..ec54b322f 100644
 +    }
  
      mul_mat_vec_q_switch_type(
-         src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, ne00,
+         src0->data, src0->type, src1_q8_1_d, ids_d, fusion_local, dst_d, dst->type, ne00,

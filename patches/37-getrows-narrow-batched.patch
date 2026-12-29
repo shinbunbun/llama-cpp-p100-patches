@@ -1,16 +1,13 @@
 diff --git a/ggml/src/ggml-cuda/getrows.cu b/ggml/src/ggml-cuda/getrows.cu
-index 08d343a47..5e72a8a6f 100644
+index 002743aeb..aedfabc36 100644
 --- a/ggml/src/ggml-cuda/getrows.cu
 +++ b/ggml/src/ggml-cuda/getrows.cu
-@@ -233,13 +233,16 @@ static void get_rows_cuda_kq(
- // The general kernel gives each gathered row its own block, which is a poor fit when the rows
- // are only a few elements wide: a scalar gather over a large index array then launches one
- // mostly-idle block per gathered row. Flatten (row, element) into a single thread index instead.
--// Kept to ne00 <= 2 so it can never take work away from the vectorised same-type path, whose
--// smallest useful width is 4 (f32) / 8 (f16).
-+// The unconditional path is kept to ne00 <= 2 so it can never take work away from the vectorised
-+// same-type path, whose smallest useful width is 4 (f32) / 8 (f16). GGML_CUDA_GETROWS_FLAT_MAX
-+// raises that bound for batched gathers, where the general kernel leaves most of a block idle.
+@@ -235,12 +235,14 @@ static void get_rows_cuda_kq(
+ 
+ // The general kernel gives each gathered row its own block, which leaves it mostly idle when the rows are narrow.
+ // Flatten (row, element) into a single thread index instead. ne00 <= 2 never takes work from the vectorised path,
+-// whose smallest width is 4 (f32) / 8 (f16).
++// whose smallest width is 4 (f32) / 8 (f16). GGML_CUDA_GETROWS_FLAT_MAX raises the bound for batched gathers.
  template<typename src0_t, typename dst_t>
  static __global__ void k_get_rows_float_narrow(
          const src0_t * src0_ptr, const int32_t * src1_ptr, dst_t * dst_ptr,
@@ -23,7 +20,7 @@ index 08d343a47..5e72a8a6f 100644
  
      ggml_cuda_pdl_lc();
      const src0_t  * GGML_CUDA_RESTRICT src0 = src0_ptr;
-@@ -248,18 +251,22 @@ static __global__ void k_get_rows_float_narrow(
+@@ -249,18 +251,22 @@ static __global__ void k_get_rows_float_narrow(
      ggml_cuda_pdl_sync();
  
      const int64_t i = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
@@ -52,7 +49,7 @@ index 08d343a47..5e72a8a6f 100644
  }
  
  template<typename src0_t, typename dst_t>
-@@ -286,16 +293,20 @@ static void get_rows_cuda_float(
+@@ -287,16 +293,20 @@ static void get_rows_cuda_float(
      GGML_ASSERT(ne11 <= std::numeric_limits<uint32_t>::max() / ne12);
      const uint3 ne12_fdv = init_fastdiv_values(ne12);
  

@@ -2,9 +2,9 @@
 
 English: [patches.md](patches.md)
 
-65 本のパッチ（性能パッチ 63 本、バックポートの 49、パーサ修正の 50）。以下は適用範囲ごとに章立てしてあるが、それぞれまとめて測った 51〜62 と 63〜74 だけは末尾にまとめて置いた。適用順はファイル名の番号である。
+56 本のパッチ（性能パッチ 55 本と、起動の修正の 75）。以下は適用範囲ごとに章立てしてあるが、それぞれまとめて測った 54〜62 と 63〜74 だけは末尾にまとめて置いた。適用順はファイル名の番号である。
 **順序には意味がある。** 複数のパッチが同じファイルに触り、後のものが前のものの上に
-成り立っている。65 本すべてを llama.cpp `v1.1.0` に対して生成しており、fuzz 0・
+成り立っている。56 本すべてを llama.cpp `v1.2.0` に対して生成しており、fuzz 0・
 オフセット 0 で適用できる（現在の `llamaCppTag` は [patches.nix](../nix/patches.nix)
 とトップレベル README を参照）。
 
@@ -32,10 +32,23 @@ English: [patches.md](patches.md)
 同形の `CPY` の連続がグラフから無くなった。18 の `L2_NORM` 側は `v0.5.0` 以降 gated delta-net の
 モデルで発火していなかった。
 
+パッチ 04 `concat-non-cont-flat`、49 `qwen4-35b-a3b-backport`、50
+`qwen3-coder-empty-string-arg`、51 `fuse-hc-post-sigmoid`、52 `topk-moe-norm-bias`、
+53 `rs-read-in-place` は、上流に入ったので `v1.2.0` で削除した
+(ggml-org/llama.cpp#33389、#33626、#33772、#33707、#32943、#30139)。51 の
+`GGML_CUDA_DISABLE_FUSE_HC_POST_SIGMOID` も無くなった。
+
+パッチ 23 `fuse-gdn-beta-sigmoid`、24 `fuse-gdn-state-gather`、25
+`gdn-gather-single-snapshot`、27 `fuse-concat-gather` は `v1.2.0` で削除した。これらを外した
+パッチ集は、入っている `v1.1.0` のパッチ集に比べて、測った gated delta-net の 2 モデル (9B と
+35B-A3B) で遅くならず、MTP の貪欲出力も一致した。4 本を個別に付け外しした比較はしていない。
+停止スイッチ (`GGML_CUDA_DISABLE_FUSE_GDN_BETA`、`..._FUSE_GDN_GATHER`、
+`GGML_CUDA_DISABLE_CONCAT_ROWS`、`..._FUSE_CONCAT_GATHER`) は無くなった。
+
 パッチ番号は再利用しない。
 
 各パッチの根拠は、それを裏づける実測値と**試したうえで棄却した代案**を含めて、パッチが
-ソースに追加するコメントに全部書いてある。このページはその索引である。パッチ 32〜47 と 49〜74 は
+ソースに追加するコメントに全部書いてある。このページはその索引である。パッチ 32〜47 と 54〜75 は
 例外で、測定値はソースではなくこのページにある。
 
 **適用範囲**は、そのパッチで得をするのが誰かの分類である:
@@ -43,14 +56,14 @@ English: [patches.md](patches.md)
 | 範囲 | 意味 |
 |---|---|
 | `sm_60` | Pascal GP100 に限定 (DP4A が無く、HFMA2 がフルレート)。他では測らずに使わないこと |
-| `no DP4A` | DP4A を持たない NVIDIA GPU (GP100 と Maxwell / Kepler) だけが通る。これらは専用の MMQ タイル表を使う。そのアーキテクチャ向けだけにビルドすると新しいカードもこの表に回る |
+| `no DP4A` | DP4A を持たない NVIDIA GPU (GP100 と Maxwell / Kepler) だけが通る。これらは専用の MMQ タイル表を使い、`v1.2.0` 以降は専用の MMVQ 起動表も使う。そのアーキテクチャ向けだけにビルドすると新しいカードもこの表に回る |
 | `pre-Turing` | Turing より前の NVIDIA に限定。**Volta を含むが、Volta は tensor core を持つうえ未実測である** |
+| `pre-Volta` | Volta より前の NVIDIA に限定 |
 | `all archs` | アーキテクチャで分岐していないので全 GPU に影響する。実測は sm_60 のみ |
 | `CUDA` | アーキテクチャ非依存の CUDA 改善 |
 | `CUDA (delta-net)` | アーキテクチャ非依存だが、gated delta-net を持つモデル (Qwen3-Next、Qwen3.5、Qwen3.8-Flash-Next と同じフィルタに入る他のアーキテクチャ) でしか発火しない |
 | `host` | CPU 側。GPU が速いほど比率が上がる |
 | `model` | ハードウェアではなくモデルアーキテクチャに依存する |
-| `parser` | サーバーのチャット出力パーサ。そのパーサを使う全モデルに、ハードウェアを問わず効く |
 
 明記がない限り、出力は無パッチ版と**ビット一致**する。
 
@@ -66,7 +79,7 @@ sm_60 は DP4A を持たないので、upstream は 4×int8 の内積をバイ�
 
 **decode +6.5〜6.8%**。数値は完全に一致する。
 
-### 02 · `mmvq-rows-per-block-sm60` — `pre-Turing`
+### 02 · `mmvq-rows-per-block-sm60` — `no DP4A`
 
 MMVQ は出力 1 行あたり 1 ブロックなので、q8_1 の活性化行を出力行の数だけ L2 から
 読み直している。pre-Turing の NVIDIA では、DRAM 帯域 (ピークの 32〜34%) でも命令数でもなく
@@ -78,7 +91,8 @@ ncols_dst 1 での掃引 (9B Q4_0、`llama-bench` tg32): 1 → 46.9、2 → 54.1
 **+23.0% は、採用値である 4 をこの掃引で測った値である。** 2 行だった旧版は end-to-end で
 +15.4% (Q4_0) / +16.5% (Q4_1) だった。+23.0% のほうは `llama-bench tg32` の値であり、
 このハーネスには投機デコードが無い ([benchmarking.ja.md](benchmarking.ja.md) を参照)。
-Turing 以降と GCN は upstream の値のままである。
+`v1.2.0` 以降、この値が効くのは DP4A の無い NVIDIA (cc 6.1 未満) だけで、専用の表を通る。
+Volta を含むほかのカードと HIP・MUSA は upstream の値のままである。
 
 ### 05 · `mmvf-f32-pascal` — `pre-Turing`
 
@@ -107,11 +121,13 @@ Turing 以降と GCN は upstream の値のままである。
 なり、upstream の 2 はどこにも残らない。実測は sm_60 のみである。Turing 以降で使うなら、
 測るか元に戻すこと。
 
-### 09 · `mmvq-nwarps-small-k-sm60` — `pre-Turing`
+### 09 · `mmvq-nwarps-small-k-sm60` — `no DP4A`
 
 ブロックは K に関係なく 4 ワープ幅だが、スレッドが K のループに入るのは
 `tid/(qi/vdr) < ncols_x/qk` のときだけである。K が小さいとブロックの後半がカーネル全体を
 通じて遊ぶ (K=512 の IQ3_XXS では 128 スレッド中 16 スレッドしか動いていなかった)。
+
+これも `v1.2.0` 以降は DP4A の無い NVIDIA にだけ効く。
 
 ホスト側から「K を覆うのに必要な最小ワープ数」を渡すようにすると、IQ3_XXS が
 64.03 → 36.64 µs、Q3_K が 106.59 → 48.27、IQ2_XS が 24.00 → 20.76 になる。
@@ -156,6 +172,10 @@ KV cache が量子化されていると `launch_fattn` はまず cache 全体を
 作る。ggml-alloc はその作業領域をグラフ予約時に**最大文脈**でサイズ決めする。KV の 1 列
 あたり 1 トークン 4 バイト、4 ヘッド × 256 の KV なら 4 KiB/token で、ctx 81,920 で 320 MiB、
 262,144 で 1,024 MiB を、文脈を使っていようがいまいが KV cache の上に払い続ける。
+
+`v1.2.0` では upstream がこのカーネルで q4_0/q4_0 と q8_0/q8_0 の K/V を直接読む
+(`GGML_CUDA_FA_QUANTS` が既定の場合)。その型では F16 の作業領域が無く、このパッチは働かない。
+以下の数値はそれより前に q4_0 KV で測ったものである。
 
 このパッチは 16,384 トークンずつ変換し、チャンクごとにカーネルを走らせ (parallel block を
 2 以上にして正規化前の部分和と (max, sum) を書かせる)、online-softmax のマージカーネルで
@@ -215,18 +235,16 @@ IQ3_XXS も同じように振ったが 256 のままが速い。他の表 (DP4A 
 Blackwell、CDNA、RDNA) は触っていない。どの表を使うかは `ggml_cuda_highest_compiled_arch`
 が決めるので、DP4A の無いアーキテクチャ向けだけにビルドすると、どのカードもこの表に回る。
 
+### 75 · `rms-norm-launch-bounds-sm60` — `pre-Volta`
+
+性能パッチではない。q8_1 の行も書く上流の `RMS_NORM` + `MUL` カーネル
+(ggml-org/llama.cpp#34122) は、4,096 列より広い行で使う実体が sm_60 で 1 スレッド 72 レジスタを
+使う。1 ブロック 1,024 スレッドでは上限が 64 なので、起動が `too many resources requested for
+launch` で失敗し、ある Q8_0 のモデルが起動しなかった。Volta より前にだけ `__launch_bounds__` を
+付けて 64 (F32) / 63 (BF16) にした。`rms_norm_f32` のほかの実体も sm_60 では生成コードが変わる。
+速度は測っていない。
+
 ## アーキテクチャ非依存の CUDA
-
-### 04 · `concat-non-cont-flat` — `CUDA`
-
-非連続 concat のカーネルは 1 ブロックを `(i1, i2, i3)` に割り当て、`i0` を `blockDim.x` で
-回すので、`min(ne0, 256)` 本しかスレッドが働かない。delta-net の conv 状態の concat は
-`ne0 = 4..8` に対して `ne1 = 8192` なので、**32k 要素のコピーに 210 万スレッド**を起動し、
-128 KiB に 33 µs (732 GB/s のカードで 4 GB/s) かかっていた。(この 33 µs は同じカーネルを
-単体で測った値で、128 KiB は `ne0 = 4` 側、224 KiB は `ne0 = 8` 側である。)
-
-1 スレッドが 1 出力要素を担当する形に平坦化して **18.0 → 4.7 µs**。decode の GPU 時間の
-1.8% にあたる。
 
 ### 10 · `mmvq-q8-1-activation-cache` — `CUDA`
 
@@ -241,6 +259,9 @@ Blackwell、CDNA、RDNA) は触っていない。どの表を使うかは `ggml_
 末尾であることを assert する。したがって確保を呼び出しをまたいで保持すると、mmvq の前に
 確保して後に解放する呼び出し元が現れた瞬間に壊れる。`ggml_cuda_mul_mat_id` の
 sorted-gather 経路がまさにそれである。代わりに、伸長のみを行う生の device 確保にしてある。
+`v1.2.0` 以降、足りなくなった古いバッファは解放せず、context の破棄まで持つ。捕獲済みの CUDA
+グラフがまだ使いうるためである。upstream が量子化済みにした行 (ggml-org/llama.cpp#34122) が
+あれば先にそれを使う。上の値はこの状態では測り直していない。
 プールのアリーナから外すとアドレス配置が変わり、`ggml_cuda_check_fusion_memory_ranges` は
 融合の可否を**実アドレス**で決めるので、約 0.5% の大半はそこで消えている。
 
@@ -281,6 +302,9 @@ upstream の融合は `rms_norm` の**後段**だけで、前段の残差加算�
 
 `k_bin_bcast` が 5,514 → 1,872 発になり、代わりに `rms_norm_f32<1024>` が 6.53 → 8.19 µs に
 なる。差し引き **+0.70%**、出力はビット一致する（dense モデルで計測）。
+
+`v1.2.0` で有効にすると、upstream が q8_1 の行も書くのに使う `RMS_NORM` + `MUL`
+(ggml-org/llama.cpp#34122) をこのパッチが取るので、その行は後で量子化し直される。出力は同じである。
 
 **v0.4.0 リベース以降は既定オフ。** 理由と、有効化（`GGML_CUDA_FUSE_PRE_ADD=1`）が
 何を保証し何を保証しないかは、パッチ 20 の後のハザード説明を参照。
@@ -651,9 +675,14 @@ HIP 向けと、CUB が `DeviceTopK` を持つビルド向けに閉じている�
 - 出力は**インデックス昇順**。チャンクを連続範囲に切り、チャンクごとの個数を scan した
   ベースに warp ballot で詰めるので、ブロックの実行順によらず決定的になる
 
-`v1.1.0` では、この変数を設定していれば、upstream のディスパッチが自前の radix top-k
-(`top_k_radix_cuda`、パッチ 28 を参照) を選ぶ場所でも、行幅によらずこちらを通る。
-upstream のカーネルは選択結果を `atomicAdd` の順で書くので、実行ごとに順序が変わる。
+upstream のディスパッチが自前の radix top-k (`top_k_radix_cuda`、パッチ 28 を参照) を
+選ぶ場所でも、行幅によらずこちらを通る。upstream のカーネルは選択結果を `atomicAdd` の順で
+書くので、実行ごとに順序が変わる。`v1.2.0` からこの部分は、パッチ 45 の gather が既定の経路になる
+**Turing より前の NVIDIA カードでは既定で有効**で、`GGML_CUDA_TOP_K_SELECT=0` で切れ、`=1` なら
+新しいカードと MUSA でも使う。AMD・MUSA と `LLAMA_KV_ROWS_DISABLE=1` のときも gather を通るが、
+このカーネルを使わなければ順序は揺れうる。HIP ビルドにはこのカーネルが無い。行は分割して処理し、ヒストグラムのメモリを 64 MB に抑える。`v1.1.0` では変数の設定が必要だったので、45 が有効で
+変数が無い構成では、同じプロンプトでもリクエストごとに出力が変わることがあった。CUB が
+`DeviceTopK` を持つビルドにはこのカーネルが無く、出力は今も揺れる。
 
 インデックス順は見た目の問題ではない。順序なし（atomicAdd 順）で出したところ、モデル
 出力が一致しなくなった（40k decode で max |dlogprob| 5.22）。パッチ 45 の疎 gather が
@@ -671,57 +700,6 @@ max |dlogprob| 0）、長文脈ベンチ（26 問 × 3 深さ）も全問の正�
 以下はアーキテクチャ非依存の CUDA 変更だが、gated delta-net の linear attention を持つ
 モデルでしか発火しない。
 
-### 23 · `fuse-gdn-beta-sigmoid` — `CUDA`
-
-`beta = sigmoid(x)` を `gated_delta_net` に畳み込む。`unary_op_kernel<op_sigmoid>` は
-`gated_delta_net_cuda` と**同数** (4,080 発、6.86 ms) 起動されており、そのうち 4,032 発は
-`grid = 1`、つまり全体が起動の固定費だった。gdn は既に `g` 側の `expf` を畳んでいる。
-
-node-preserving (gdn が畳み込んだノードの dst も書く) なので使用回数の解析は不要であり、
-結果はビット一致する。`v1.1.0` では、sigmoid の入力が sigmoid または gdn の出力とメモリ上で
-重なるとき (融合カーネルは入力を読みながら両方の出力を書く) と、gdn が MMA 経路を取るとき、
-replay の入力を持つときは発火しない。
-停止スイッチ: `GGML_CUDA_DISABLE_FUSE_GDN_BETA`。
-
-### 24 · `fuse-gdn-state-gather` — `CUDA`
-
-SSM state の `GET_ROWS` (2 MB の gather) を `gated_delta_net` に畳み込む。
-`k_get_rows_float_vec` は gdn と同数 (3,984 発、46.24 ms、decode の 1.4%) 起動されており、
-中身はキャッシュから 2 MB コピーして渡すだけの往復だった。gdn は既に**新しい** state を
-キャッシュへ直接書いているので、入力側も直接読ませる。
-
-`GET_ROWS` は 10 ノード手前にあるので、**ノードの実行を後回しにして消費側に畳み込む機構**を
-入れている。並行ストリームを使っている場合は順序の入れ替えが危険なので無効化する。
-`v1.1.0` では 1 行の `GET_ROWS` でしか発火しない。cache fusion と重なるとカーネルは自分が
-読むキャッシュに書くので、シーケンスが複数あると、あるシーケンスが読む行を別のシーケンスが
-同じ起動の中で書きうる。gdn が MMA 経路を取るとき、replay の入力を持つときも飛ばす。
-停止スイッチ: `GGML_CUDA_DISABLE_FUSE_GDN_GATHER`。
-
-### 25 · `gdn-gather-single-snapshot` — `CUDA`
-
-行番号の退避を、層ごとではなくグラフ 1 本につき 1 回にする。全 SSM 層が同じインデックス
-テンソルを使うので、層ごとに退避すると DtoD コピーが 4,080 発 (+7.31 ms) 増える。
-
-### 27 · `fuse-concat-gather` — `CUDA`
-
-conv 状態の `GET_ROWS` を、直後の `CONCAT` に畳み込む (そのために `dim == 0` の CONCAT を
-1 スレッド 1 行にする)。`build_conv_state` は 96 KB の行を gather して即 concat する往復で、
-どちらのカーネルも 42 / 51 GB/s、つまり天井の 7〜8% しか出ておらず、律速は添字の割り戻し
-だった (`concat_cont<T,0>` は `ne0` がたった 4 なのに **64bit の実行時除算**をしており、
-GP100 には 64bit の除算器が無い)。
-
-単体ベンチでは、2 カーネルの 7.203 µs が**融合で 2.819 µs (−61%)** になる。
-
-**行単位化だけでは効果がゼロである** (平均 +0.006%、8 ラウンド中プラスは 3 本)。
-1 スレッド 1 行が単体で得になるのは、dst の行がちょうど 16 B、つまりベクトルストア 1 発に
-なるときだけである。行単位化**と融合を合わせる**と平均 +0.74%、8 ラウンド中プラス 7 本に
-なる。カーネル 1 発が丸ごと消えるからである。したがって、融合しない経路は 16 B の行だけに
-絞ってある。
-
-停止スイッチ: `GGML_CUDA_DISABLE_CONCAT_ROWS` / `GGML_CUDA_DISABLE_FUSE_CONCAT_GATHER`。
-
----
-
 ### 39 · `gdn-lanes-per-column` — `CUDA`
 
 `v0.7.0` より前の gated delta-net のカーネルは状態の 1 列を warp 全体に広げていたので、
@@ -736,7 +714,7 @@ upstream は自前で 1 warp に 4 列、つまり 1 列 8 レーンを割り当
 その上に残った部分である。`GGML_GDN_LPC=16` は 1 warp に 2 列、1 列を 8 ではなく 16 レーンに
 する（レーンあたりの行数が半分、リダクションが 1 段増え、スレッド数が倍になる）。
 `GGML_GDN_LPC_MIN_TOK`（既定 32）トークン以上で効く。未設定は upstream の 8 で、
-`GGML_GDN_LPC=8` は何も変えない。実体があるのは `S_v == 128` かつ 32 レーンのデバイスだけ
+`GGML_GDN_LPC=8` は何も変えない。`v1.2.0` では q・k・v が BF16 のときもこの変数を無視する。実体があるのは `S_v == 128` かつ 32 レーンのデバイスだけ
 なので、それ以外ではこの変数は無視される。16 は以前は狭める側だったが、いまは広げる側で
 ある。そのため以下の数値（16 レーン対 warp 幅）は引き継げず、16 対 8 は測っていない。
 
@@ -801,6 +779,8 @@ used ビットマップを走査して、使われた要素だけを戻す。未
 
 > P100 依存でも投機デコード依存でもない、**llama.cpp 一般の改善**である。
 
+`v1.2.0` 以降、この不変条件の初期化は upstream の `ggml_backend_sched_set_graph_size` が行う。
+
 ### 22 · `decode-sched-slots` — `host`
 
 upstream はグラフ枠を 1 つしか持たないので、種別と `n_tokens` が毎ステップ変わる
@@ -842,6 +822,11 @@ context のバッファを使う sched が 1 本ならこれで足りるが、�
 MTP ありなら 1 リクエスト目、なしなら 2 リクエスト目)。prefill がたいてい無事なのは、ubatch が
 トークン上限を超えて枠を通らないからにすぎない。`-sm tensor` では枠は一切使われず、
 `LLAMA_DEC_SLOTS` も `LLAMA_DEC_MAX_TOK` も効かない。
+
+`v1.2.0` では、親の計算バッファを共有する context (既定では MTP の下書き側) は、
+`LLAMA_DEC_SLOTS` を指定しない限り枠を持たない。枠を持つと節約が打ち消されるためで、下書きの
+速度への影響は単独では測っていない。upstream の MoE キャッシュが計算バッファを借りている間も
+枠は使わない。
 
 メモリが k-pool の有効な hybrid memory のとき (`v0.6.0`、疎アテンション MoE。GLM5-Next も該当するが未計測) も枠を無効にする。
 このグラフはプールのテンソルが伸びてもトポロジーを保つので、遅延 reserve された枠が
@@ -917,7 +902,8 @@ expert をホストメモリに置いた MoE の prefill は、層ごとに 3 �
 参照しないグラフでだけ使い、世代番号と上書き範囲の最大値を公開するので、持ち主は
 どのバイトが壊れたかを知って直せる。先読みは専用のバックエンドで走り、グラフ単位の
 同期では待たれないので、持ち主は直す前に
-`ggml_backend_sched_staging_synchronize()` で完了を待ち、バッファを解放する前に
+`ggml_backend_sched_staging_synchronize()` で完了を待ち (`v1.2.0` 以降は領域からの
+コピーの完了も待つ。この漏れはコードを読んで見つけたもので、再現はしていない)、バッファを解放する前に
 `ggml_backend_sched_clear_staging_area()` で登録を外す。producer 表は 16 バックエンド分
 しかなく、入りきらないスケジューラは、誰も完了を待たないメモリを借りるのではなく
 重み先読みを無効のままにする。先読みはバッファを持つデバイスに
@@ -930,7 +916,8 @@ expert キャッシュから約 1 GB を借りている。
 (`--moe-cache-mib`) が有効なときにこれを使う。先読みは、そのキャッシュから expert を出す
 copy callback を迂回してしまうためである。
 
-既定は無効（`LLAMA_SCHED_WPF=<MiB>`、測定時は 1000）。40k 文脈への追記と新規 20k:
+既定は無効（`LLAMA_SCHED_WPF=<MiB>`、測定時は 1000）。スケジューラが先読みした重みを
+最初に使ったとき、`weight prefetch in use` をログに出す。40k 文脈への追記と新規 20k:
 
 | | 無効 | 有効 |
 |---|---:|---:|
@@ -966,7 +953,8 @@ CUDA0 の計算バッファが 2,596 MiB から 9,512 MiB に増え、16 GiB の
 載らなくなった。このパッチで 2,600 MiB に戻る (`v0.5.0` で測定)。`v0.6.0` の同じ構成では、
 45 を書き直したのでどちらでも載り、無いと 3,402 MiB、あると 1,976 MiB である。上限は `GGML_SCHED_MAX_SPLIT_INPUTS` に
 固定し、ノードが新たに持ち込む入力を重複なく数えるので、入力リストの容量に引きずられて
-ずれることはない。**既定オフ**で、`GGML_SCHED_SPLIT_INPUTS_CAP=1` で有効になる。上限に届く
+ずれることはない。`v1.2.0` では upstream がホスト重みのコピーを split ごとに持つので、
+この split の入力にまだ無い重みは新規と数える。**既定オフ**で、`GGML_SCHED_SPLIT_INPUTS_CAP=1` で有効になる。上限に届く
 グラフでは split の境界が動くうえ、必要だと示せたのはこのワークロードだけだからである。
 
 ## モデル依存
@@ -974,7 +962,7 @@ CUDA0 の計算バッファが 2,596 MiB から 9,512 MiB に増え、16 GiB の
 ### 15 · `mtp-draft-vocab` — `model`
 
 **MTP のドラフトヘッドだけ**、語彙を部分集合に絞る。対象は qwen35 と qwen35moe の MTP グラフ (71 があれば qwen4exp も) で、
-ほかのアーキテクチャでは警告を出して無視する（`v1.1.0` では Hadamard で畳み込まれた LM ヘッドも同様）。幅 1 の Q4_1 GEMV を grid X で分解すると、
+ほかのアーキテクチャでは警告を出して無視する（`v1.1.0` では Hadamard で畳み込まれた LM ヘッド、`v1.2.0` 以降は LM ヘッドが `d2t` で切り詰め済みのモデルも同様）。幅 1 の Q4_1 GEMV を grid X で分解すると、
 その 12.7% は `output.weight` (606 MiB) というテンソル 1 本で、1 呼び出し 1188.8 µs =
 535 GB/s、HBM2 ピークの 73% にあたる完全な帯域律速である。このうち 75% がドラフト側で、
 decode の wall time の 8.1% を占める。
@@ -1140,6 +1128,10 @@ flash attention にタイルカーネルではなくベクトルカーネルを�
 チャンクの出力は 2 分木の concat でつなぐ。左結合の連鎖だと、各段でそれまでの全チャンクを
 コピーし直すためである。この木を選んでいた `LLAMA_QSA_TREE_CONCAT` は効果がなくなった。
 
+`v1.2.0` の upstream は、Turing 以降では選んだセルを KV の行リストとして flash attention に
+渡せる (ggml-org/llama.cpp#33007)。それが使える場合は `LLAMA_QSA_GATHER=1` でもこのパッチより
+そちらが優先され、gather に戻すには `LLAMA_KV_ROWS_DISABLE=1` が要る。P100 には影響しない。
+
 ### 46 · `qwen4exp-moe-expert-cache` — `model`
 
 48 層 × 512 expert のルーティング重みは 16 GiB のカードに載らないので、
@@ -1155,7 +1147,8 @@ expert がすべてホスト側でない場合。`v1.1.0` では Hadamard 回転
 
 upstream にもホスト側 expert 用の GPU キャッシュがある (`--moe-cache-mib`、
 ggml-org/llama.cpp#29887、既定オフ)。両者は重ならない。upstream のキャッシュを有効にした
-context ではこちらは確保されず、`LLAMA_MOE_CACHE` は警告を出して無視される。
+context ではこちらは確保されず、`LLAMA_MOE_CACHE` は警告を出して無視される。GPU のスロットには元の重みしか無いので、LoRA アダプタを
+読み込んでいるあいだもこの経路は使わない。
 
 `LLAMA_MOE_CACHE=<slots>` で有効化する（未設定なら無効）。
 `LLAMA_MOE_CACHE_INTERVAL`（既定 32）が再計画の間隔、`LLAMA_MOE_CACHE_WINDOW`
@@ -1214,84 +1207,15 @@ MMQ は共有ゼロスロットが作る重複 ID を 1 本に畳んでしまう
 本番ビルド、62/78 は開発中の 56 スロット構成での測定で、p ≥ 0.5 は その間にある 59/78 対
 61/78 の比較の値である。公開ビルドで採点し直してはいない。
 
-### 49 · `qwen4-35b-a3b-backport` — `model`
+## Qwen4-35B-A3B の decode: 54〜62
 
-性能パッチではない。上流の Qwen4-35B-A3B 対応（ggml-org/llama.cpp#33626、最初の
-リリースは `v1.1.1`）のうち、`v1.1.0` のビルドがこのモデルを読み込んで配信するのに
-要る部分だけを持ってくる。`qwen4` の pre-tokenizer、qwen3-coder パーサの compact な
-`<think></think>` と `tool` ロールの扱い、サーバーの `reasoning_effort="off"`、
-`qwen4exp` の 40 層形状のモデル種別ラベル、expert を持たないファイルで 0 除算に
-ならないためのガードである。このモデルは Qwen3.8-Flash-Next と同じ `qwen4exp`
-アーキテクチャなので、42 と 45〜47 はそのまま効く。#33626 の変換器・チャット
-テンプレートのファイル・dense FFN の経路・テストは含めていない。上流で変換した
-GGUF は自分のテンプレートを持っておりそのまま読める。dense の Qwen4 は、expert の
-テンソルが無いとして読み込み時に拒否される。`v1.1.1` 以降へのリベースで消える。
-
-変更のうち 2 つは、上流と同じく他のモデルにも届く。qwen3-coder パーサを使うモデルで、
-thinking オフ時の生成プロンプトが `<think></think>` で終わるテンプレートは compact と
-判定される。Nemotron 3 Nano がこれに当たるが、thinking オン時は `<think>\n` と書く
-テンプレートである。`reasoning_effort="off"` はどのモデルでも `"none"` と同じ扱いに
-なり、`enable_thinking` を false にして effort を落とす。`enable_thinking` を読まない
-テンプレートは、未知の effort ではなく既定の effort で描画される。
-
-上流の制約もそのまま残る。Qwen4 のテンプレートが受けるのは `low`・`high`・`xhigh`・
-`off` で、それ以外の `reasoning_effort` は HTTP 400 になる。`enable_thinking` が false の
-ときは `off` 以外の effort を拒否する。`reasoning_effort="off"` は
-`chat_template_kwargs` の `enable_thinking: true` に負ける。ツールの引数は、
-`</parameter>` だけの行を含むとそこで切れる。改行 1 つだけの引数は 50 が直す。
-
-P100 で UD-IQ4_XS を ctx 262,144・q4_0 KV・ubatch 6144・`--n-cpu-moe 40` と
-`LLAMA_QSA_CHUNK=64 LLAMA_QSA_PAD=1 LLAMA_MMVQ_MMID_MAX=31 LLAMA_MOE_CACHE=120 LLAMA_MOE_CACHE_MAXTOK=31 LLAMA_MOE_CACHE_INTERVAL=128 LLAMA_SCHED_PREFETCH=1 LLAMA_SCHED_WPF=1000 GGML_OP_OFFLOAD_MIN_BATCH=768 GGML_CUDA_TOP_K_SELECT=1 GGML_CUDA_GETROWS_FLAT_MAX=64 GGML_CUDA_GETROWS_Q4_0_BLK=1 GGML_GDN_LPC=16 LLAMA_QWEN4EXP_HC_FOLD=1 GGML_SCHED_SPLIT_INPUTS_CAP=1`
-で測ると、40k の decode は 5 セッションで 30.3〜39.2 t/s（最も静かな回で 38.0〜39.2、
-ホストのロードアベレージが 24 の回で 30.3。expert はホスト側で計算するので、CPU が
-他に使われていると下がる）、210k は
-1 セッションで 33.3〜33.7 t/s、冷 prefill は 562 / 537 t/s、ピークは 13,843 MiB だった。
-同じファイルを無改変の `v1.1.1`・ubatch 2048・環境変数なしで動かすと、40k の decode は
-`--n-cpu-moe 40` で 17.7〜20.1 t/s（ピーク 7,009 MiB）、`--n-cpu-moe 22`（expert 18 層を
-GPU、ロード直後 14,325 MiB）で 23.3〜23.8 t/s である。210k は `--n-cpu-moe 40` でしか
-測っておらず、10.3〜11.4 t/s だった。
-
-## チャットパーサ
-
-### 50 · `qwen3-coder-empty-string-arg` — `parser`
-
-性能パッチではなく、上流にもまだ入っていない。未マージの ggml-org/llama.cpp#33772 の
-うちパーサの部分である。qwen3-coder のツール呼び出しパーサは、文字列の引数を
-`<parameter=name>\n…\n</parameter>` の形で待つ。空の値を
-`<parameter=name>\n</parameter>` と書くモデルでは、その引数自身の閉じ列が無くなり、
-パーサは次の閉じ列まで読み進めて、間のマークアップを引数の値にしてしまう
-（ggml-org/llama.cpp#33752）。編集ツールではこれが置換後の文字列になるので、呼び出しは
-成功し、`</parameter>\n</function>\n</tool_call>…` がファイルに書かれる。このパッチは、
-開きタグの直後の改行をタグの一部ではなく省略可能な前置きとして扱い、この形を空文字として
-解析する。
-
-Qwen4-35B-A3B は、thinking の有無にかかわらず、空の値をこの形で書くことがある。49 で
-使ったツール呼び出し 7 場面では、パッチ前は空文字または改行 1 つへの置換が、4 セッションで
-後続のマークアップを値として取り込んだ。パッチ後は、140 場面（thinking 有り・無し、
-ストリーミング有り・無し、サーバー既定のそれぞれを 4 シードずつ）で 365 回の呼び出しに、
-マークアップを引数へ取り込んだものも解析に失敗したものも無く、置換の 2 場面で出た編集 37 回の
-うち 36 回は空文字を運び、残る 1 回はモデルが代わりに選んだ 2 行分の置換だった。49 の項に書いた `</parameter>` の行で切れる
-制約は別のもので、パッチ後も起きる。
-
-代償は次のとおりで、このパーサを使う全モデルに及ぶ。
-
-- `<parameter=name>\n</parameter>` は空文字として読まれるので、改行 1 つをこの形で書く
-  モデルでは改行が失われる。改行 1 つの正規の書き方
-  `<parameter=name>\n\n\n</parameter>` は、これまでどおり `"\n"` になる。
-- 1 行目が `</parameter>` の値は空文字として読まれる。パッチ前は解析できていた。
-- 開きタグ直後の改行を文法が強制しなくなる。文字列と他の型の両方を取る引数で、モデルが
-  この改行を省くと、数値・null・オブジェクトが文字列として返る。
-
-#33772 のテストは含めていない。土台が上流の修正を持った時点で消える。
-
-## Qwen4-35B-A3B の decode: 51〜62
-
-この 12 本は Qwen4-35B-A3B (`qwen4exp`、40 層) の decode から出ている。routed expert の一部は
-ホストに置いている。51〜56 は上流のプルリクエストの移植、57〜62 はこのリポジトリ独自のもので
-ある。移植は土台がその変更を持った時点で消える。付随するテストは、上流のものもこのリポジトリの
+これらは Qwen4-35B-A3B (`qwen4exp`、40 層) の decode から出ている。routed expert の一部は
+ホストに置いている。この回は `v1.1.0` 上の 51〜62 の 12 本で、51〜53 は `v1.2.0` で上流に
+入った。54〜56 は上流のプルリクエストかその残り、57〜62 はこのリポジトリ独自のものである。
+移植は土台がその変更を持った時点で消える。付随するテストは、上流のものもこのリポジトリの
 ものもパッチに含めていない。
 
-実測は**まとめての効果だけ**で、残りのパッチ集に重ねて測った。項目に書いたものを除き、
+実測は 51〜62 の**まとめての効果だけ**で、残りのパッチ集に重ねて測った。項目に書いたものを除き、
 パッチ単独の数値は無い。P100 で UD-IQ4_XS のファイルを ctx 262,144、q4_0 KV、
 `--n-cpu-moe 40`、expert キャッシュ (46) 有りで動かし、MTP 無し、57 を有効 (`LLAMA_QSA_POOL_VIEW=1`)、
 62 を無効にして測った。
@@ -1311,50 +1235,20 @@ Qwen4-35B-A3B は、thinking の有無にかかわらず、空の値をこの形
 62 を除き、この構成の temperature 0 の出力は 51〜62 の有無で**ビット一致**する (MTP 無し同士と
 MTP 有り同士で比較)。57 と 62 は**既定オフ**で、残りは既定で有効、それぞれ無効化スイッチを持つ。
 
-### 51 · `fuse-hc-post-sigmoid` — `CUDA`
-
-ggml-org/llama.cpp#33707 の移植。上流は `SCALE -> SIGMOID -> SCALE -> DSV4_HC_POST` を
-hyper-connection の post カーネルに融合する。統合した `hc_*_down_inject` を分割前にまとめて
-スケールした場合や 42 で畳み込んだ場合のように、inject の重みが `1/hc` を既に持っていると、先頭の
-`SCALE` が無くなって `SIGMOID -> SCALE -> DSV4_HC_POST` になり、融合に掛からなかった。この
-3 op の形も融合する。畳み込んでいない場合は 59 が inject に `SCALE` を戻すので、そこでは
-4 op の形のほうが使われる。`DSV4_HC_POST` を持つグラフ (DeepSeek-V4、`qwen4exp`) でしか発火しない。
-無効化: `GGML_CUDA_DISABLE_FUSE_HC_POST_SIGMOID=1`。
-
-### 52 · `topk-moe-norm-bias` — `CUDA`
-
-ggml-org/llama.cpp#32943 の移植で、`v1.1.1` に含まれる。top-k MoE の融合が、expert の重みの
-正規化で和をクランプする代わりにバイアスを足す形 (scale 1 の `SCALE`) も受け付ける。
-DeepSeek-V4.1 や、expert の重みの正規化に epsilon を持つモデルがこの形を組む。上のモデルは
-`CLAMP` で正規化するので、そこでは発火しない。無効化スイッチは無い。
-
-### 53 · `rs-read-in-place` — `model`
-
-ggml-org/llama.cpp#30139 の移植で、`v1.1.1` に含まれる。再帰状態を持つモデル (Mamba、RWKV、
-gated delta-net など `build_rs` を通るもの) で、ubatch の状態がその ubatch 自身のセルに
-あるときは、先に gather して写すのをやめ、キャッシュの行からその場で読む。ロールバックの
-スナップショット、ゼロにした状態、gated delta-net の replay 入力は従来どおり写しを通る。1 シーケンスの decode では状態の `GET_ROWS` が空に
-なるので、その gather を消費側に融合する 24 と 27 はそこでは発火しなくなる。
-無効化: `LLAMA_RS_DISABLE_IN_PLACE=1`。
-
 ### 54 · `fuse-gdn-conv-state-prologue` — `CUDA (delta-net)`
 
-ggml-org/llama.cpp#33868 の移植で、上流では `v1.1.1` の後にマージされた。融合は 2 つある。
-再帰層の conv 履歴
-(`GET_ROWS`/`CONCAT` -> 状態の書き込み -> `TRANSPOSE` -> `CONT` -> `SSM_CONV` -> `SILU`) と、
-gated delta-net の前処理 (q と k の `RMS_NORM -> SCALE` 2 つ、ゲートの `ADD -> SOFTPLUS -> MUL`、
-beta の `SIGMOID`) を `GATED_DELTA_NET` のカーネルに入れるものである。23・24・39 の上に
-載せてあり、融合したカーネルは 23 と 24 の引数をそのまま持ち、`GGML_GDN_LPC=16` では 1 warp
-2 列で起動し、24 や 27 がそのノード宛ての遅延 gather を持っている間は使わない。
+以前は ggml-org/llama.cpp#33868 の移植だった。これは 2 つの融合を足すもので、再帰層の conv
+履歴と、gated delta-net の前処理 (q と k の `RMS_NORM -> SCALE` 2 つ、ゲートの
+`ADD -> SOFTPLUS -> MUL`、beta の `SIGMOID`) を `GATED_DELTA_NET` のカーネルに入れる。
+`v1.2.0` は両方を持つので、上流に無い分だけが 39 の上に残っている。
 
-上流との違いとして、前処理の融合を 32 トークン以下の ubatch に限った (conv の融合は上流でも
-32 トークン以下に限られている)。上流は prefill を chunked の
-テンソルコアカーネルに任せるが、Turing より前のカードはそれを取らないので、prompt の ubatch
-ではトークンごと・warp ごとに norm を計算し直すことになる。prefill は 23 と 39 の経路に残る。
-conv の入力を生かしておく割り当て上の依存も、conv の融合が発火する ubatch にだけ付ける。prompt の ubatch では
-予約する計算バッファがその入力の分だけ膨らんでいた。
-無効化: `GGML_CUDA_DISABLE_FUSE_SSM_CONV_STATE=1`、`GGML_CUDA_DISABLE_FUSE_GDN_PROLOGUE=1`。
-前処理の上限は `GGML_CUDA_GDN_PROLOGUE_MAX_TOK` (既定 32) で変えられる。
+- 前処理の融合は、Turing より前のカードでは既定で 32 トークン以下の ubatch に限る。上流は
+  prefill を chunked のテンソルコアカーネルに任せるが、これらのカードはそれを取らないので、
+  prompt の ubatch ではトークンごと・warp ごとに norm を計算し直すことになる。上限は
+  `GGML_CUDA_GDN_PROLOGUE_MAX_TOK` で変えられ、指定した場合は全 GPU に効く
+- conv の入力を生かしておく割り当て上の依存は、conv の融合が発火する 32 トークン以下にだけ
+  付けるので、prompt の ubatch で計算バッファが膨らまない
+- 停止スイッチ: `GGML_CUDA_DISABLE_FUSE_SSM_CONV_STATE=1`、`GGML_CUDA_DISABLE_FUSE_GDN_PROLOGUE=1`
 
 ### 55 · `top-k-iota-single-row` — `CUDA`
 
@@ -1403,7 +1297,7 @@ MoE ブロックの末尾を MoE の重み付き和のカーネルに入れる�
 `ADD`、重み付き和、ゲート付き shared expert とその後の `ffn_out` の `ADD`
 (`reduction + shexp*sigmoid(gate)`) である。そのためにグラフは shared expert の `SIGMOID` と
 `MUL` を routed expert の後、`ADD` の隣に組む。行列積は 46 と同じく CPU 分割の前に展開する。
-各段は置き換える op と同じ丸めをするので**ビット一致**。32 トークン以下でだけ発火し、
+各段は置き換える op と同じ丸めをするので**ビット一致**。32 トークン以下で結果が F32 のときだけ発火し、
 必要な割り当て上の依存もそのときだけ付けるので、prompt の ubatch はカーネルも計算バッファも
 変わらない。
 無効化: `GGML_CUDA_DISABLE_FUSE_MOE_FFN_TAIL=1`。`LLAMA_QWEN4EXP_SHEXP_GATE_EARLY=1` で
@@ -1509,7 +1403,7 @@ MoE ブロックの末尾を MoE の重み付き和のカーネルに入れる�
 q8_0 のブロックは 34 バイトで 2 バイト境界にしか揃わないため、`mul_mat_vec_q` は重みの int を
 2 回に分けて読む。このカーネルは先に行全体を 16 バイト単位で共有メモリへ移す。スレッドと重みの対応、
 部分和、リダクション順は `mul_mat_vec_q` と同じなので**ビット一致**する。対象は K = 2048 で 4,096 行
-以上 (LM ヘッド) と K = 8192 の、1〜2 列。LM ヘッドは単体の 1 列で 1,318 → 909 µs になる。
+以上 (LM ヘッド) と K = 8192 の、1〜2 列。`v1.2.0` では 63・64・66 は結果が F32 のときだけ使う。LM ヘッドは単体の 1 列で 1,318 → 909 µs になる。
 K = 2048 で行の少ないもの (shared expert) は、単体では速いがグラフの中では縮まなかったので外した。
 **既定オフ**: `GGML_CUDA_Q8_STAGED_LONG=1`。
 
@@ -1523,7 +1417,7 @@ K = 2048 で行の少ないもの (shared expert) は、単体では速いがグ
 
 短い行 (K ≤ 512、1〜2 列) の前の `SCALE -> SILU -> MUL_MAT(Q8_0)` で、SILU を計算するカーネルが
 結果をそのまま 10 の活性キャッシュへ量子化し、途中の 2 つは書き出さない。hyper-connection ごとに
-発行が 1 回、グラフ全体で 80 回減る。値は 3 段を順に計算したものと同じで**ビット一致。
+発行が 1 回、グラフ全体で 80 回減る。`v1.2.0` ではテンソル単位の scale が付いた重みは対象外。値は 3 段を順に計算したものと同じで**ビット一致。
 既定オフ**: `GGML_CUDA_FUSE_SILU_Q8_1=1`。
 
 ### 66 · `mmvq-q5k-staged-sm60` — `sm_60`
@@ -1541,7 +1435,7 @@ K = 2048、4,096 行以上、1〜2 列の Q5_K。gated delta-net 層の統合し
 なく 32 個をまとめ、段ごとに持つ値を半分にしながら足す。加算の木は同じなので**ビット一致**する。
 8 トークン以上で使う tile カーネルは一致しないので、そちらを下へ広げる方法は採らなかった。
 q4_0 の鍵 52,000 本で、1 トークン 104 → 40 µs、2 トークン 198 → 56 µs。効果は文脈の深さと
-ともに増える。対象は 128 次元・4 ヘッドの鍵。
+ともに増える。対象は 128 次元・4 ヘッドの鍵で、`v1.2.0` では F8_E4M3 の鍵も含む。
 **既定オフ**: `GGML_CUDA_INDEXER_SHARE_KEYS=1`。
 
 ### 68 · `fuse-unary-mul-slices` — `CUDA`
@@ -1553,9 +1447,9 @@ q4_0 の鍵 52,000 本で、1 トークン 104 → 40 µs、2 トークン 198 �
 ### 69 · `fuse-gdn-pending-rows` — `CUDA (delta-net)`
 
 巻き戻しの replay を持つ gated delta-net のグラフは、層ごとに pending 行 3 つを `GET_ROWS` で写す。
-これを 54 の conv 履歴のカーネルに一緒に写させ、3 つのノードは何も発行しない。このモデルでは
+これを conv 履歴の融合カーネル (上流のもの。54 を参照) に一緒に写させ、3 つのノードは何も発行しない。このモデルでは
 1 グラフあたり 90 回減る。先にグラフの最適化で 3 つを `SILU` の後ろへ動かし、間の処理が関係する
-メモリに触るときは融合しない。1 系列だけが対象。**ビット一致。既定オフ**:
+メモリに触るときは融合しない。`v1.2.0` では間に `MUL_MAT` や `MUL_MAT_ID` があるときも融合しない。1 系列だけが対象。**ビット一致。既定オフ**:
 `GGML_CUDA_FUSE_GDN_PENDING_ROWS=1`。`GGML_CUDA_DISABLE_FUSE_SSM_CONV_STATE=1` のときは働かない。
 
 ### 70 · `mtp-merge-catchup` — `host`
@@ -1586,7 +1480,7 @@ expert キャッシュが有効だと、キャッシュの履歴がパスの区�
 ミスが 0〜3 個だと、時間の大半はスレッドを起こす手間とバリア待ちである。4 ノードを、間にバリアの
 無い 1 つの OpenMP の並列区間で実行し、スレッドは 1 つのカウンタから仕事を取る。ミスが無ければ誰も
 起こさずに戻る。内積・量子化・SWIGLU は既存の関数なので**ビット一致**する。ミスの無い層は
-65 → 4 µs、1 個の層は 126 → 80 µs。対象は、ちょうどこの 4 ノードで 4 トークン以下のグラフ、
+65 → 4 µs、1 個の層は 126 → 80 µs。対象は、ちょうどこの 4 ノードで 4 トークン以下のグラフ (`v1.2.0` では結果が F32 で、重みと入力に scale が無いもの)、
 OpenMP ビルド、repack されていない重み、NUMA なし。
 **既定オフ**: `GGML_CPU_FUSE_MOE_MISS=1`。
 

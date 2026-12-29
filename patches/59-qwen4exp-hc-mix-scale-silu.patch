@@ -1,9 +1,17 @@
-diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 7cf22d695..dc70f9778 100644
---- a/ggml/src/ggml-cuda/ggml-cuda.cu
-+++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -6327,6 +6327,21 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
-         return 1;
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 44278d140..0712d8235 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -14,6 +14,7 @@
+ #include "moe-weighted-reduction.cuh"
+ #include "norm.cuh"
+ #include "rope.cuh"
++#include "scale.cuh"
+ #include "snake.cuh"
+ #include "softcap.cuh"
+ #include "ssm-conv.cuh"
+@@ -2693,6 +2694,21 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
+         }
      }
  
 +    static const bool disable_scale_silu = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSE_SCALE_SILU");
@@ -25,10 +33,11 @@ index 7cf22d695..dc70f9778 100644
          ggml_cuda_op_dsv4_hc_post(*cuda_ctx, cgraph->nodes[i + 3], node, cgraph->nodes[i + 2]);
          return 3;
 diff --git a/ggml/src/ggml-cuda/scale.cu b/ggml/src/ggml-cuda/scale.cu
-index d53f906c5..8f0d886b1 100644
+index 101a50208..74d5599ab 100644
 --- a/ggml/src/ggml-cuda/scale.cu
 +++ b/ggml/src/ggml-cuda/scale.cu
-@@ -1,10 +1,12 @@
+@@ -3,11 +3,13 @@
+ #include "common-fastdiv.cuh"
  #include "scale.cuh"
  #include "convert.cuh"
 +#include "unary.cuh"
@@ -42,7 +51,7 @@ index d53f906c5..8f0d886b1 100644
  static __global__ void scale_f32(const T * x, T * dst, const float scale, const float bias, const uint32_t k,
                                   const uint3 ne0, const uint3 ne1, const uint3 ne2,
                                   const uint32_t s01, const uint32_t s02, const uint32_t s03,
-@@ -24,10 +26,14 @@ static __global__ void scale_f32(const T * x, T * dst, const float scale, const
+@@ -27,10 +29,14 @@ static __global__ void scale_f32(const T * x, T * dst, const float scale, const
      const size_t i_src = d0.y + size_t(d1.y)*s01 + size_t(d2.y)*s02 + size_t(d2.x)*s03;
      const size_t i_dst = d0.y + size_t(d1.y)*s1  + size_t(d2.y)*s2  + size_t(d2.x)*s3;
  
@@ -59,7 +68,7 @@ index d53f906c5..8f0d886b1 100644
  static void scale_f32_cuda(const T * x, T * dst, const float scale, const float bias, const ggml_tensor * src0, const ggml_tensor * t, cudaStream_t stream) {
      const int64_t k  = ggml_nelements(src0);
      const size_t  ts = sizeof(T);
-@@ -39,7 +45,7 @@ static void scale_f32_cuda(const T * x, T * dst, const float scale, const float
+@@ -42,7 +48,7 @@ static void scale_f32_cuda(const T * x, T * dst, const float scale, const float
  
      const int64_t num_blocks = (k + CUDA_SCALE_BLOCK_SIZE - 1) / CUDA_SCALE_BLOCK_SIZE;
      const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(MIN(MAX_GRIDDIM_X, num_blocks), CUDA_SCALE_BLOCK_SIZE, 0, stream);
@@ -68,7 +77,7 @@ index d53f906c5..8f0d886b1 100644
          src0->nb[1]/ts, src0->nb[2]/ts, src0->nb[3]/ts,
          t->nb[1]/ts,    t->nb[2]/ts,    t->nb[3]/ts);
  }
-@@ -63,3 +69,18 @@ void ggml_cuda_op_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+@@ -66,3 +72,18 @@ void ggml_cuda_op_scale(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
          scale_f32_cuda((const float *) src0->data, (float *) dst->data, scale, bias, src0, dst, stream);
      }
  }
@@ -88,7 +97,7 @@ index d53f906c5..8f0d886b1 100644
 +    scale_f32_cuda<float, true>((const float *) src0->data, (float *) silu_dst->data, scale, bias, src0, silu_dst, ctx.stream());
 +}
 diff --git a/ggml/src/ggml-cuda/scale.cuh b/ggml/src/ggml-cuda/scale.cuh
-index 8ff75c829..036b5669f 100644
+index 58a82b6b0..91b5001af 100644
 --- a/ggml/src/ggml-cuda/scale.cuh
 +++ b/ggml/src/ggml-cuda/scale.cuh
 @@ -3,3 +3,6 @@
@@ -98,11 +107,33 @@ index 8ff75c829..036b5669f 100644
 +
 +// SCALE -> SILU in one kernel: silu_dst = silu(scale*x + bias), the SCALE output is not written
 +void ggml_cuda_op_scale_silu(ggml_backend_cuda_context & ctx, const ggml_tensor * scale_node, ggml_tensor * silu_dst);
+diff --git a/src/models/clef2.cpp b/src/models/clef2.cpp
+index 296458377..664229679 100644
+--- a/src/models/clef2.cpp
++++ b/src/models/clef2.cpp
+@@ -63,7 +63,7 @@ llama_model_clef2::graph::graph(const llm_graph_params & params) : llama_model_q
+             cur = build_layer_attn(nullptr, nullptr, inp_kpool, cur, inp_pos, il);
+         }
+ 
+-        res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
++        res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il, attn_mix.inject_scale);
+ 
+         hc_mix ffn_mix = build_hc_mix(res_hc,
+                 model.layers[il].hc_ffn_norm,
+@@ -76,7 +76,7 @@ llama_model_clef2::graph::graph(const llm_graph_params & params) : llama_model_q
+         cur = build_layer_ffn(ffn_mix.cur, il);
+         cb(cur, "ffn_out", il);
+ 
+-        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
++        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il, ffn_mix.inject_scale);
+         cb(res_hc, "l_last", il);
+     }
+ 
 diff --git a/src/models/models.h b/src/models/models.h
-index faf355f08..7020bbb53 100644
+index 0ced98d54..c3a58f8df 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -3121,6 +3121,7 @@ struct llama_model_qwen4exp : public llama_model_base {
+@@ -3197,6 +3197,7 @@ struct llama_model_qwen4exp : public llama_model_base {
          struct hc_mix {
              ggml_tensor * cur;     // the mixed [n_embd, T] stream
              ggml_tensor * inject;  // [hc, T] scatter weights, null when the inject weights are null
@@ -110,21 +141,21 @@ index faf355f08..7020bbb53 100644
          };
  
          hc_mix build_hc_mix(
-@@ -3136,7 +3137,8 @@ struct llama_model_qwen4exp : public llama_model_base {
+@@ -3212,7 +3213,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                      ggml_tensor * residual,
                      ggml_tensor * block_out,
                      ggml_tensor * inject,
 -                            int   il);
 +                            int   il,
-+                          float   inject_scale = 1.0f);
++                          float   inject_scale);
  
          bool hc_prescaled(const ggml_tensor * w) const;
  
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 1e435fe77..d8cec01fb 100644
+index 962182163..3114737a8 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -448,16 +448,27 @@ llama_model_qwen4exp::graph::build_hc_mix(
+@@ -462,16 +462,27 @@ llama_model_qwen4exp::graph::build_hc_mix(
  
      ggml_tensor * lo = nullptr;
      ggml_tensor * inject = nullptr;
@@ -156,7 +187,7 @@ index 1e435fe77..d8cec01fb 100644
          cb(inject, "hc_inject", il);
      } else {
          lo = build_lora_mm(w_down, xn);
-@@ -499,17 +510,22 @@ llama_model_qwen4exp::graph::build_hc_mix(
+@@ -513,17 +524,22 @@ llama_model_qwen4exp::graph::build_hc_mix(
          cb(inject, "hc_inject", il);
      }
  
@@ -181,7 +212,7 @@ index 1e435fe77..d8cec01fb 100644
      // 2*sigmoid centres the scatter weights on 1, so a zero injection is a plain residual add
      ggml_tensor * w = ggml_sigmoid(ctx0, inject);
      w = ggml_scale(ctx0, w, 2.0f);
-@@ -927,7 +943,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -945,7 +961,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
              res_hc = ggml_reshape_3d(ctx0, res_hc, n_embd, hc, res_hc->ne[1]);
          }
  
@@ -190,16 +221,16 @@ index 1e435fe77..d8cec01fb 100644
  
          hc_mix ffn_mix = build_hc_mix(res_hc,
                  model.layers[il].hc_ffn_norm,
-@@ -941,7 +957,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -959,7 +975,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
          cur = build_layer_ffn(cur, il, ffn_mix.inject);
          cb(cur, "ffn_out", il);
  
 -        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
 +        res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il, ffn_mix.inject_scale);
  
-         // "l_last" is the layer output name that build_cvec and imatrix look for
+         res_hc = build_cvec(res_hc, il);
          cb(res_hc, "l_last", il);
-@@ -1037,12 +1053,12 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -1059,12 +1075,12 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
      ggml_tensor * cur    = attn_mix.cur;
      cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);

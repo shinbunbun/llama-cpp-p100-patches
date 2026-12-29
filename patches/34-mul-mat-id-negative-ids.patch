@@ -1,8 +1,8 @@
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 852d6e106..d8a6b0729 100644
+index 39620c269..5ef0f46fa 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -3475,6 +3475,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
+@@ -3692,6 +3692,10 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
          for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
              for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
                  const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];

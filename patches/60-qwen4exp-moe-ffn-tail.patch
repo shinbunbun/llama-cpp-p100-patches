@@ -1,10 +1,10 @@
-diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index dc70f9778..e5d704d49 100644
---- a/ggml/src/ggml-cuda/ggml-cuda.cu
-+++ b/ggml/src/ggml-cuda/ggml-cuda.cu
-@@ -4247,6 +4247,101 @@ static bool ggml_cuda_match_moe_weighted_reduction(
+diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
+index 0712d8235..1e9a15620 100644
+--- a/ggml/src/ggml-cuda/fusion.cu
++++ b/ggml/src/ggml-cuda/fusion.cu
+@@ -1079,6 +1079,101 @@ static bool ggml_cuda_match_moe_weighted_reduction(
+     return true;
  }
- 
  
 +// the MoE reduction with its neighbours (see ggml_cuda_op_moe_weighted_reduction_ext):
 +//   [ADD(experts, experts2)] MUL, VIEW..., ADD... [UNARY(SIGMOID, gate), MUL(shexp, sigmoid), ADD(reduction, MUL)]
@@ -28,7 +28,8 @@ index dc70f9778..e5d704d49 100644
 +
 +    const ggml_tensor * add0  = node->op == GGML_OP_ADD ? node : nullptr;
 +    const int           start = add0 ? node_idx + 1 : node_idx;
-+    if (start >= cgraph->n_nodes || !ggml_cuda_match_moe_weighted_reduction(cgraph, start, out.red)) {
++    if (start >= cgraph->n_nodes || !ggml_cuda_match_moe_weighted_reduction(cgraph, start, out.red) ||
++            out.red.dst->type != GGML_TYPE_F32) {
 +        return false;
 +    }
 +
@@ -100,11 +101,10 @@ index dc70f9778..e5d704d49 100644
 +    out.node_count  = count;
 +    return true;
 +}
-+
+ 
  static bool ggml_cuda_can_fuse(const struct ggml_cgraph *                cgraph,
                                 int                                       node_idx,
-                                std::initializer_list<enum ggml_op>       ops,
-@@ -5322,6 +5417,24 @@ static int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph
+@@ -2134,6 +2229,20 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
          }
      }
  
@@ -112,13 +112,9 @@ index dc70f9778..e5d704d49 100644
 +    if (!disable_moe_tail && (node->op == GGML_OP_ADD || node->op == GGML_OP_MUL)) {
 +        ggml_cuda_moe_ffn_tail_match t;
 +        if (ggml_cuda_match_moe_ffn_tail(cgraph, i, t)) {
-+            const int  output_idx = i + t.node_count - 1;
-+            bool       ok         = ggml_cuda_check_fusion_memory_ranges(cgraph, i, t.node_count, &output_idx, 1);
-+            // the split inputs are leafs, which the range check skips
-+            for (const ggml_tensor * src : { t.red.experts, t.experts2, t.red.expert_scale, t.red.weights, t.shexp, t.gate }) {
-+                ok = ok && (src == nullptr || !ggml_cuda_tensors_overlap(t.dst, src));
-+            }
-+            if (ok) {
++            const int output_idx = i + t.node_count - 1;
++            // the split inputs have no op, so check_inputs is needed
++            if (ggml_cuda_check_fusion_memory_ranges(cgraph, i, t.node_count, &output_idx, 1, nullptr, /*check_inputs =*/ true)) {
 +                ggml_cuda_op_moe_weighted_reduction_ext(*cuda_ctx, t.red.experts, t.experts2, t.red.expert_scale,
 +                        t.red.weights, t.shexp, t.gate, t.dst);
 +                return t.node_count - 1;
@@ -129,31 +125,31 @@ index dc70f9778..e5d704d49 100644
      if (node->op == GGML_OP_MUL) {
          ggml_cuda_moe_weighted_reduction_match match;
          if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
-@@ -6801,6 +6914,18 @@ static void ggml_backend_cuda_graph_optimize(ggml_backend_t backend, ggml_cgraph
-                 }
+@@ -2784,6 +2893,18 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
              }
+         }
  
-+            static const bool disable_moe_tail = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSE_MOE_FFN_TAIL");
-+            ggml_cuda_moe_ffn_tail_match tail;
-+            if (!disable_moe_tail && ggml_cuda_match_moe_ffn_tail(cgraph, i, tail)) {
-+                for (const ggml_tensor * t : { tail.red.experts, tail.experts2, tail.red.expert_scale, tail.red.weights, tail.shexp, tail.gate }) {
-+                    if (t != nullptr) {
-+                        params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), tail.dst);
-+                    }
++        static const bool disable_moe_tail = ggml_cuda_env_flag("GGML_CUDA_DISABLE_FUSE_MOE_FFN_TAIL");
++        ggml_cuda_moe_ffn_tail_match tail;
++        if (!disable_moe_tail && ggml_cuda_match_moe_ffn_tail(cgraph, i, tail)) {
++            for (const ggml_tensor * t : { tail.red.experts, tail.experts2, tail.red.expert_scale, tail.red.weights, tail.shexp, tail.gate }) {
++                if (t != nullptr) {
++                    params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), tail.dst);
 +                }
-+                i += tail.node_count - 1;
-+                continue;
 +            }
++            i += tail.node_count - 1;
++            continue;
++        }
 +
-             ggml_cuda_moe_weighted_reduction_match match;
-             if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
-                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
+         ggml_cuda_moe_weighted_reduction_match match;
+         if (ggml_cuda_match_moe_weighted_reduction(cgraph, i, match)) {
+             params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(match.experts), match.dst);
 diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cu b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
-index 11ec58497..ef3faa8db 100644
+index 637223dc3..658a591a4 100644
 --- a/ggml/src/ggml-cuda/moe-weighted-reduction.cu
 +++ b/ggml/src/ggml-cuda/moe-weighted-reduction.cu
-@@ -63,3 +63,96 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
-                                   (float *) dst->data, n_embd, n_tokens, (int) n_expert_used, stream);
+@@ -72,3 +72,96 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
+     }
      CUDA_CHECK(cudaGetLastError());
  }
 +
@@ -250,7 +246,7 @@ index 11ec58497..ef3faa8db 100644
 +    CUDA_CHECK(cudaGetLastError());
 +}
 diff --git a/ggml/src/ggml-cuda/moe-weighted-reduction.cuh b/ggml/src/ggml-cuda/moe-weighted-reduction.cuh
-index b72f947ab..b7d39bad0 100644
+index 627fded5c..7a731e85e 100644
 --- a/ggml/src/ggml-cuda/moe-weighted-reduction.cuh
 +++ b/ggml/src/ggml-cuda/moe-weighted-reduction.cuh
 @@ -5,3 +5,14 @@ void ggml_cuda_op_moe_weighted_reduction(ggml_backend_cuda_context & ctx,
@@ -269,12 +265,12 @@ index b72f947ab..b7d39bad0 100644
 +                                             const ggml_tensor *         gate,
 +                                             ggml_tensor *               dst);
 diff --git a/src/models/models.h b/src/models/models.h
-index 7020bbb53..55b8cb7ed 100644
+index c3a58f8df..9d7f289cd 100644
 --- a/src/models/models.h
 +++ b/src/models/models.h
-@@ -3140,6 +3140,8 @@ struct llama_model_qwen4exp : public llama_model_base {
+@@ -3216,6 +3216,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                              int   il,
-                           float   inject_scale = 1.0f);
+                           float   inject_scale);
  
 +        ggml_tensor * gate_shexp(ggml_tensor * ffn_shexp, ggml_tensor * shared_gate, int il);
 +
@@ -282,18 +278,18 @@ index 7020bbb53..55b8cb7ed 100644
  
          ggml_tensor * build_layer_attn(
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index d8cec01fb..87114d396 100644
+index 3114737a8..256aa05d1 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -5,6 +5,7 @@
- 
+@@ -6,6 +6,7 @@
  #include <algorithm>
  #include <cinttypes>
+ #include <cstring>
 +#include <cstdlib>
  
  // bad metadata must be catchable: GGML_ASSERT aborts the whole process
  static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
-@@ -2004,10 +2005,22 @@ static bool inject_late() {
+@@ -2296,6 +2297,15 @@ static bool inject_late() {
      return v;
  }
  
@@ -307,7 +303,11 @@ index d8cec01fb..87114d396 100644
 +}
 +
  ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, const int il, ggml_tensor * independent) {
-     GGML_ASSERT(model.layers[il].ffn_gate_inp != nullptr);
+     if (model.layers[il].ffn_gate_inp == nullptr) {
+         cur = build_ffn(cur,
+@@ -2308,7 +2318,10 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+         return cur;
+     }
  
 -    ggml_tensor * ffn_shexp = nullptr;
 +    static const bool gate_early = getenv("LLAMA_QWEN4EXP_SHEXP_GATE_EARLY") && atoi(getenv("LLAMA_QWEN4EXP_SHEXP_GATE_EARLY"));
@@ -317,7 +317,7 @@ index d8cec01fb..87114d396 100644
      if (model.layers[il].ffn_up_shexp != nullptr) {
          // shared experts, as in the Qwen3Next reference
          ffn_shexp =
-@@ -2020,14 +2033,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -2321,14 +2334,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
          cb(ffn_shexp, "ffn_shexp", il);
  
          // shared expert has its own sigmoided gate (ffn_gate_inp_shexp, one value per token)
@@ -341,7 +341,7 @@ index d8cec01fb..87114d396 100644
      }
  
      ggml_tensor * moe_out = moe_inp && moe_inp->active && cur->ne[1] > 0 ? build_moe_cached(cur, il, ffn_shexp, inject_late() ? nullptr : independent) :
-@@ -2045,6 +2061,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
+@@ -2346,6 +2362,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_ffn(ggml_tensor * cur, co
      cb(moe_out, "ffn_moe_out", il);
  
      if (ffn_shexp) {

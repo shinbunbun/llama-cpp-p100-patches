@@ -6,23 +6,23 @@ ggml-org/llama.cpp#34149 (MIT, open). It is written against the ggml-backend API
 no code was taken from it.
 
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index 7842c08ca..c3650a70c 100644
+index 47d6cb122..a4c7f76d0 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
-@@ -4,8 +4,12 @@
+@@ -4,9 +4,12 @@
  #include "llama-memory-recurrent.h"
  
  #include <algorithm>
 +#include <atomic>
  #include <cinttypes>
+ #include <cstring>
  #include <cstdlib>
-+#include <cstring>
 +#include <system_error>
 +#include <thread>
  
  // bad metadata must be catchable: GGML_ASSERT aborts the whole process
  static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
-@@ -549,6 +553,102 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
+@@ -563,6 +566,102 @@ ggml_tensor * llama_model_qwen4exp::graph::build_hc_combine(
      return cur;
  }
  
@@ -125,7 +125,7 @@ index 7842c08ca..c3650a70c 100644
  struct llama_model_qwen4exp::moe_cache {
      ~moe_cache() { ggml_backend_sched_clear_staging_area(buf.get()); }
  
-@@ -577,6 +677,8 @@ struct llama_model_qwen4exp::moe_cache {
+@@ -591,6 +690,8 @@ struct llama_model_qwen4exp::moe_cache {
      int64_t warm      = 0;
      int64_t warm_left = 0;
  
@@ -134,7 +134,7 @@ index 7842c08ca..c3650a70c 100644
      // the buffer doubles as the scheduler's staging area while no graph uses the cache
      uint64_t stage_epoch = 0;
  
-@@ -722,6 +824,18 @@ llama_model_qwen4exp::moe_cache * llama_model_qwen4exp::moe_cache_get() const {
+@@ -739,6 +840,18 @@ llama_model_qwen4exp::moe_cache * llama_model_qwen4exp::moe_cache_get() const {
      LLAMA_LOG_INFO("%s: expert cache: %lld slots per layer, %.2f MiB\n", __func__, (long long) n_slot,
              ggml_backend_buffer_get_size(mc->buf.get())/1024.0/1024.0);
  
@@ -153,7 +153,7 @@ index 7842c08ca..c3650a70c 100644
      mc->slot_of.assign(n_layer, std::vector<int32_t>(mc->n_expert, -1));
      mc->in_slot.assign(n_layer, std::vector<int32_t>(n_slot, -1));
      mc->counts .assign(n_layer, std::vector<int32_t>(mc->n_expert, 0));
-@@ -840,7 +954,12 @@ private:
+@@ -857,7 +970,12 @@ private:
                  const auto & l = model.layers[il];
                  for (auto [dst, src] : { std::make_pair(mc.up[il], l.ffn_up_exps), std::make_pair(mc.gate[il], l.ffn_gate_exps),
                                           std::make_pair(mc.down[il], l.ffn_down_exps) }) {
@@ -167,7 +167,7 @@ index 7842c08ca..c3650a70c 100644
                  }
                  mc.slot_of[il][e] = s;
                  mc.in_slot[il][s] = e;
-@@ -850,6 +969,9 @@ private:
+@@ -867,6 +985,9 @@ private:
                  mc.upload_maps(il);
              }
          }

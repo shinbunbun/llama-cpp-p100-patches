@@ -1,14 +1,14 @@
-diff --git a/ggml/src/ggml-cuda/common.cuh b/ggml/src/ggml-cuda/common.cuh
-index 5b3c32858..ff3412801 100644
---- a/ggml/src/ggml-cuda/common.cuh
-+++ b/ggml/src/ggml-cuda/common.cuh
-@@ -801,9 +801,21 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
+diff --git a/ggml/src/ggml-cuda/common-math.cuh b/ggml/src/ggml-cuda/common-math.cuh
+index 51efa2850..a68ce5670 100644
+--- a/ggml/src/ggml-cuda/common-math.cuh
++++ b/ggml/src/ggml-cuda/common-math.cuh
+@@ -60,7 +60,16 @@ static __device__ __forceinline__ int ggml_cuda_dp4a(const int a, const int b, i
+ 
  #if __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
      return __dp4a(a, b, c);
- #else // __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
-+#if __CUDA_ARCH__ >= 600
-+    // sm_60 (GP100) has no DP4A. PTX vmad (scalar MAC with byte selectors) avoids the
-+    // byte extraction (BFE/SHR), cutting dot4 from ~15 to ~6.75 SASS instructions.
+-#else // __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
++#elif __CUDA_ARCH__ >= 600
++    // sm_60 has no DP4A. PTX vmad selects the bytes itself, which avoids the byte extraction.
 +    int r = c;
 +    asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %0;\n\t"
 +        "vmad.s32.s32.s32 %0, %1.b1, %2.b1, %0;\n\t"
@@ -20,7 +20,3 @@ index 5b3c32858..ff3412801 100644
      const int8_t * a8 = (const int8_t *) &a;
      const int8_t * b8 = (const int8_t *) &b;
      return c + a8[0]*b8[0] + a8[1]*b8[1] + a8[2]*b8[2] + a8[3]*b8[3];
-+#endif
- #endif // __CUDA_ARCH__ >= GGML_CUDA_CC_DP4A || defined(GGML_USE_MUSA)
- 
- #endif // defined(GGML_USE_HIP)
